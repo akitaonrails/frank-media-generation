@@ -1,0 +1,9 @@
+/target
+/data
+/dist
+/docs
+.git
+.env
+*.db
+*.db-shm
+*.db-wal

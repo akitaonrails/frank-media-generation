@@ -1,0 +1,64 @@
+# Frank Media Studio — Nano-Banana-style conversational image & video service
+# Built for AMD Strix Halo (ROCm / gfx1151) and headless ComfyUI stacks.
+#
+# SELinux note (openSUSE MicroOS / Fedora):
+# - Uses `security_opt: [label:disable]` and ZERO `:Z` suffixes on bind/NFS mounts.
+# - Keep SQLite metadata (`DB_HOST_DIR`) on local storage and point `MEDIA_HOST_DIR`
+#   to a NAS or dedicated data volume so large images/videos stay out of root snapshots.
+# - Docker socket access is strictly type-locked in Rust (`StackKind` enum) to ONLY:
+#   `comfyui-moss-image`, `comfyui-minimax-image`, and `comfyui-minimax`.
+
+name: frank_media
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: frank-media-generation:local
+    container_name: frank-media-web
+    restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 2g
+    security_opt:
+      - label:disable
+    ports:
+      - "${HOST_BIND:-127.0.0.1}:${PORT:-3110}:3110"
+    volumes:
+      - ${DB_HOST_DIR:-./data/db}:/data/db
+      - ${MEDIA_HOST_DIR:-./data/media}:/data/media
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /sys/class/drm:/sys/class/drm:ro
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3110"
+      DB_PATH: "/data/db/frank-media.sqlite3"
+      MEDIA_DIR: "/data/media"
+      BACKEND_MODE: "${BACKEND_MODE:-comfyui}"
+      COMFYUI_HOST_BIND: "${COMFYUI_HOST_BIND:-127.0.0.1}"
+      COMFY_MOSS_URL: "${COMFY_MOSS_URL:-http://127.0.0.1:8188}"
+      COMFY_MINIMAX_IMAGE_URL: "${COMFY_MINIMAX_IMAGE_URL:-http://127.0.0.1:8189}"
+      COMFY_MINIMAX_VIDEO_URL: "${COMFY_MINIMAX_VIDEO_URL:-http://127.0.0.1:8190}"
+      DOCKER_MANAGE_CONTAINERS: "${DOCKER_MANAGE_CONTAINERS:-true}"
+      DOCKER_SOCK: "/var/run/docker.sock"
+      COMFYUI_STACK_HOST_DIR: "${COMFYUI_STACK_HOST_DIR:-/var/opt/docker/ai/comfyui}"
+      COMFYUI_MODELS_HOST_DIR: "${COMFYUI_MODELS_HOST_DIR:-/srv/comfyui/models}"
+      COMFYUI_STATE_HOST_DIR: "${COMFYUI_STATE_HOST_DIR:-/srv/comfyui/state}"
+      COMFYUI_CACHE_HOST_DIR: "${COMFYUI_CACHE_HOST_DIR:-/srv/comfyui/cache}"
+      VIDEO_GID: "${VIDEO_GID:-485}"
+      RENDER_GID: "${RENDER_GID:-488}"
+      CONTAINER_MEM_LIMIT_GB: "${CONTAINER_MEM_LIMIT_GB:-32}"
+      CONTAINER_MEMSWAP_LIMIT_GB: "${CONTAINER_MEMSWAP_LIMIT_GB:-40}"
+      SHM_SIZE_GB: "${SHM_SIZE_GB:-8}"
+      DOWNLOAD_MAX_RATE: "${DOWNLOAD_MAX_RATE:-80M}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+      IDLE_TTL_SECS: "${IDLE_TTL_SECS:-600}"
+      LLAMA_SWAP_URL: "${LLAMA_SWAP_URL:-}"
+      DIRECTOR_LLM_MODEL: "${DIRECTOR_LLM_MODEL:-}"
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

@@ -1,0 +1,38 @@
+[package]
+name = "frank-media-generation"
+version = "0.1.0"
+edition = "2024"
+description = "Nano-Banana-style conversational image & video studio for AMD Strix Halo (ROCm)"
+license = "MIT"
+
+[dependencies]
+topcoat = { version = "=0.12.1", features = [
+    "anyhow",
+    "font-fontsource",
+    "fs",
+    "multipart",
+    "sse",
+    "tailwind",
+    "websocket",
+] }
+anyhow = "1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-core = "0.3"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.29"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+urlencoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[build-dependencies]
+topcoat = { version = "=0.12.1", default-features = false, features = ["tailwind"] }

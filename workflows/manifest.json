@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "description": "Headless ComfyUI HTTP/WebSocket API (POST /prompt) workflow templates and parameter bindings for ROCm (AMD Strix Halo gfx1151).",
+  "rocm_notes": {
+    "attention": "MOSS-Image uses native 'comfy kitchen attention' (INT8 quantized attention supported on AMD ROCm via comfy-kitchen). MiniMax stacks use PyTorch/AOTriton SDPA with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 baked into the container image; never inject CUDA-only PathchSageAttentionKJ nodes.",
+    "memory_management": "Run one heavy stack at a time on 64 GB UMA systems, or call POST /free with {\"unload_models\": true, \"free_memory\": true} before switching active stacks.",
+    "minimax_image_vram_optimization": "The optional 8.82 GB Qwen3.5-9B LLM prompt-enhancer used in UI workflows is intentionally omitted from headless MiniMax-Image API templates because external callers supply the final prompt directly."
+  },
+  "apps": {
+    "moss-image": {
+      "default_port": 8188,
+      "resolution_multiple": 32,
+      "workflows": {
+        "t2i": {
+          "file": "comfyui/apps/moss-image/api-workflows/t2i.json",
+          "description": "8-step DMD2 Turbo text-to-image.",
+          "output_node": { "node_id": "90", "class_type": "SaveImage", "history_key": "images" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "text", "type": "string" },
+            "negative_prompt": { "node_id": "11", "input": "text", "type": "string", "default": "" },
+            "width": { "node_id": "12", "input": "width", "type": "int", "default": 1344, "multiple_of": 32 },
+            "height": { "node_id": "12", "input": "height", "type": "int", "default": 768, "multiple_of": 32 },
+            "seed": { "node_id": "20", "input": "seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "20", "input": "steps", "type": "int", "default": 8 },
+            "cfg": { "node_id": "20", "input": "cfg", "type": "float", "default": 1.0 },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "moss_t2i" }
+          }
+        },
+        "control": {
+          "file": "comfyui/apps/moss-image/api-workflows/control.json",
+          "description": "8-step DMD2 Turbo single-image depth control (DepthAnythingV2Preprocessor + MOSSImageControl). Optional region color map can be attached to node '18' input 'color_map'.",
+          "output_node": { "node_id": "90", "class_type": "SaveImage", "history_key": "images" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "text", "type": "string" },
+            "negative_prompt": { "node_id": "11", "input": "text", "type": "string", "default": "" },
+            "control_image": { "node_id": "100", "input": "image", "type": "uploaded_filename" },
+            "width": { "node_id": "14", "input": "width", "type": "int", "default": 1344, "multiple_of": 32, "note": "GetImageSize (node '15') automatically propagates width/height to EmptyFlux2LatentImage ('12') and depth-map ImageScale ('17')." },
+            "height": { "node_id": "14", "input": "height", "type": "int", "default": 768, "multiple_of": 32 },
+            "control_strength": { "node_id": "18", "input": "strength", "type": "float", "default": 1.0 },
+            "control_end_percent": { "node_id": "18", "input": "end_percent", "type": "float", "default": 0.5 },
+            "seed": { "node_id": "20", "input": "seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "20", "input": "steps", "type": "int", "default": 8 },
+            "cfg": { "node_id": "20", "input": "cfg", "type": "float", "default": 1.0 },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "moss_control" }
+          }
+        }
+      }
+    },
+    "minimax-image": {
+      "default_port": 8189,
+      "resolution_multiple": 32,
+      "workflows": {
+        "t2i": {
+          "file": "comfyui/apps/minimax-image/api-workflows/t2i.json",
+          "description": "Distilled MiniMax H3 Image text-to-image (SamplerLCM + linear_quadratic, 6-10 steps, tuned around ~2-4 MP).",
+          "output_node": { "node_id": "90", "class_type": "SaveImage", "history_key": "images" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "prompt", "type": "string" },
+            "width": { "node_id": "10", "input": "width", "type": "int", "default": 2048, "multiple_of": 32 },
+            "height": { "node_id": "10", "input": "height", "type": "int", "default": 1152, "multiple_of": 32 },
+            "seed": { "node_id": "20", "input": "noise_seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "23", "input": "steps", "type": "int", "default": 10, "recommended_range": [6, 12] },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "minimax_image_t2i" }
+          }
+        },
+        "edit": {
+          "file": "comfyui/apps/minimax-image/api-workflows/edit.json",
+          "description": "Multi-reference MiniMax H3 Image editing (1..16 reference images). Uses built-in MiniMaxH3ImageConditioning V3 Autogrow inputs.",
+          "output_node": { "node_id": "90", "class_type": "SaveImage", "history_key": "images" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "prompt", "type": "string", "note": "Refer to reference images 1-based in the prompt as <Picture 1>, <Picture 2>, ..., <Picture N>." },
+            "width": { "node_id": "10", "input": "width", "type": "int", "default": 0, "multiple_of": 32, "note": "0 automatically matches <Picture 1>'s scaled width; otherwise set an explicit multiple of 32." },
+            "height": { "node_id": "10", "input": "height", "type": "int", "default": 0, "multiple_of": 32, "note": "0 automatically matches <Picture 1>'s scaled height; otherwise set an explicit multiple of 32." },
+            "seed": { "node_id": "20", "input": "noise_seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "23", "input": "steps", "type": "int", "default": 10, "recommended_range": [6, 12] },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "minimax_image_edit" }
+          },
+          "dynamic_reference_images": {
+            "min_images": 1,
+            "max_images": 16,
+            "schema_max_images": 100,
+            "target_node_id": "10",
+            "load_image_node_id_base": 100,
+            "autogrow_input_pattern": "images.image_{index_0_based}",
+            "prompt_tag_pattern": "<Picture {index_1_based}>",
+            "instructions": "For k in 0..N (where 1 <= N <= 16): create LoadImage node str(100 + k) with {\"class_type\": \"LoadImage\", \"inputs\": {\"image\": uploaded_filenames[k]}}, and set node \"10\".inputs[f\"images.image_{k}\"] = [str(100 + k), 0]. Remove any unused LoadImage nodes and unused images.image_* keys."
+          }
+        }
+      }
+    },
+    "minimax": {
+      "default_port": 8190,
+      "resolution_multiple": 32,
+      "fps": 24,
+      "frame_length_rule": {
+        "grid": "17 * k + 5",
+        "formula": "let raw = (seconds * 24.0).round().max(5.0) as i32; let length = raw + (5 - (raw % 17)).rem_euclid(17);",
+        "examples": {
+          "22": "~0.92s",
+          "56": "~2.33s",
+          "90": "~3.75s",
+          "124": "~5.17s (default)",
+          "175": "~7.29s",
+          "243": "~10.13s",
+          "362": "~15.08s"
+        }
+      },
+      "workflows": {
+        "t2va": {
+          "file": "comfyui/apps/minimax/api-workflows/t2va.json",
+          "description": "8-step Turbo V4 text-to-video+audio (24 fps H.264 MP4 with synchronized audio).",
+          "output_node": { "node_id": "90", "class_type": "VHS_VideoCombine", "history_key": "gifs" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "prompt", "type": "string" },
+            "width": { "node_id": "10", "input": "width", "type": "int", "default": 1344, "multiple_of": 32 },
+            "height": { "node_id": "10", "input": "height", "type": "int", "default": 768, "multiple_of": 32 },
+            "length": { "node_id": "10", "input": "length", "type": "int", "default": 124, "grid": "17*k+5" },
+            "seed": { "node_id": "20", "input": "noise_seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "23", "input": "steps", "type": "int", "default": 8 },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "minimax_t2va" }
+          }
+        },
+        "fl2va": {
+          "file": "comfyui/apps/minimax/api-workflows/fl2va.json",
+          "description": "8-step Turbo V4 first-frame (+ optional last-frame) image-to-video+audio.",
+          "output_node": { "node_id": "90", "class_type": "VHS_VideoCombine", "history_key": "gifs" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "prompt", "type": "string" },
+            "first_frame": { "node_id": "100", "input": "image", "type": "uploaded_filename" },
+            "last_frame_optional": {
+              "target_node_id": "10",
+              "target_input": "last_frame",
+              "load_image_node_id": "101",
+              "instructions": "Optional: to constrain the ending frame, insert node \"101\" = {\"class_type\": \"LoadImage\", \"inputs\": {\"image\": last_frame_filename}} and set node \"10\".inputs[\"last_frame\"] = [\"101\", 0]."
+            },
+            "width": { "node_id": "10", "input": "width", "type": "int", "default": 1344, "multiple_of": 32 },
+            "height": { "node_id": "10", "input": "height", "type": "int", "default": 768, "multiple_of": 32 },
+            "length": { "node_id": "10", "input": "length", "type": "int", "default": 124, "grid": "17*k+5" },
+            "seed": { "node_id": "20", "input": "noise_seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "23", "input": "steps", "type": "int", "default": 8 },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "minimax_fl2va" }
+          }
+        },
+        "ref2va": {
+          "file": "comfyui/apps/minimax/api-workflows/ref2va.json",
+          "description": "8-step Turbo V4 multi-reference subject/scene-to-video+audio (1..9 reference images via MiniMaxH3ReferenceToVideo).",
+          "output_node": { "node_id": "90", "class_type": "VHS_VideoCombine", "history_key": "gifs" },
+          "parameters": {
+            "prompt": { "node_id": "10", "input": "prompt", "type": "string", "note": "Refer to reference images 1-based in the prompt as <Picture 1>, <Picture 2>, ..., <Picture N>." },
+            "width": { "node_id": "10", "input": "width", "type": "int", "default": 1344, "multiple_of": 32 },
+            "height": { "node_id": "10", "input": "height", "type": "int", "default": 768, "multiple_of": 32 },
+            "length": { "node_id": "10", "input": "length", "type": "int", "default": 124, "grid": "17*k+5" },
+            "ref_image_size": { "node_id": "10", "input": "ref_image_size", "type": "enum", "options": ["match", "max"], "default": "match" },
+            "seed": { "node_id": "20", "input": "noise_seed", "type": "u64", "default": 42 },
+            "steps": { "node_id": "23", "input": "steps", "type": "int", "default": 8 },
+            "filename_prefix": { "node_id": "90", "input": "filename_prefix", "type": "string", "default": "minimax_ref2va" }
+          },
+          "dynamic_reference_images": {
+            "min_images": 1,
+            "max_images": 9,
+            "target_node_id": "10",
+            "load_image_node_id_base": 100,
+            "autogrow_input_pattern": "ref_images.ref_image_{index_0_based}",
+            "prompt_tag_pattern": "<Picture {index_1_based}>",
+            "instructions": "For k in 0..N (where 1 <= N <= 9): create LoadImage node str(100 + k) with {\"class_type\": \"LoadImage\", \"inputs\": {\"image\": uploaded_filenames[k]}}, and set node \"10\".inputs[f\"ref_images.ref_image_{k}\"] = [str(100 + k), 0]. Note: VHS_VideoCombine outputs appear under history[prompt_id].outputs[\"90\"][\"gifs\"]."
+          }
+        }
+      }
+    }
+  }
+}
