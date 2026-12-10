@@ -6,7 +6,7 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, StackKind},
     db::MediaAsset,
     workflows::{
         WorkflowKind, frames_to_seconds, normalize_picture_tags, seconds_to_minimax_frames,
@@ -80,6 +80,25 @@ impl AspectPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoPairMode {
+    #[default]
+    Auto,
+    StartEnd,
+    Characters,
+}
+
+impl VideoPairMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "start_end" | "keyframes" | "transition" => Self::StartEnd,
+            "characters" | "cast" | "refs" => Self::Characters,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DirectorInput {
     pub raw_prompt: String,
@@ -87,8 +106,10 @@ pub struct DirectorInput {
     pub aspect: AspectPreset,
     pub requested_duration_secs: Option<f64>,
     pub explicit_refs: Vec<MediaAsset>,
+    pub highlight_guide_ref: Option<MediaAsset>,
     pub latest_thread_image: Option<MediaAsset>,
     pub explicit_seed: Option<u64>,
+    pub video_pair_mode: VideoPairMode,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +147,52 @@ impl AiDirector {
         Self { http }
     }
 
+    /// Fast zero-I/O stack prediction used by the queue scheduler for warm-VRAM stack affinity.
+    pub fn estimate_target_stack(
+        raw_prompt: &str,
+        mode: RequestedMode,
+        has_explicit_refs: bool,
+        has_prev_thread_image: bool,
+    ) -> StackKind {
+        let lower = raw_prompt.trim().to_ascii_lowercase();
+        let wants_video = match mode {
+            RequestedMode::Video => true,
+            RequestedMode::BestImage | RequestedMode::FastImage | RequestedMode::DepthControl => {
+                false
+            }
+            RequestedMode::Auto => detect_video_intent(&lower),
+        };
+        if wants_video {
+            return StackKind::MinimaxVideo;
+        }
+        let has_refs =
+            has_explicit_refs || (has_prev_thread_image && detect_iterative_edit_intent(&lower));
+        match mode {
+            RequestedMode::DepthControl => StackKind::MossImage,
+            RequestedMode::FastImage => {
+                if has_refs && !detect_depth_structure_intent(&lower) {
+                    StackKind::MinimaxImage
+                } else {
+                    StackKind::MossImage
+                }
+            }
+            RequestedMode::BestImage => StackKind::MinimaxImage,
+            RequestedMode::Auto | RequestedMode::Video => {
+                if has_refs {
+                    if detect_depth_structure_intent(&lower) {
+                        StackKind::MossImage
+                    } else {
+                        StackKind::MinimaxImage
+                    }
+                } else if detect_fast_stylized_draft_intent(&lower) {
+                    StackKind::MossImage
+                } else {
+                    StackKind::MinimaxImage
+                }
+            }
+        }
+    }
+
     pub async fn plan(&self, cfg: &AppConfig, input: &DirectorInput) -> DirectorPlan {
         let trimmed = input.raw_prompt.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -154,56 +221,75 @@ impl AiDirector {
         }
 
         // Clamp reference counts per workflow capabilities
+        let has_highlight_guide = input.highlight_guide_ref.is_some() && !wants_video;
+        if has_highlight_guide && effective_refs.len() >= 15 {
+            effective_refs.truncate(15);
+        }
         let ref_count = effective_refs.len();
 
         // 2. Choose the optimal workflow
-        let workflow = match input.mode {
-            RequestedMode::FastImage => {
-                if ref_count >= 1 && detect_depth_structure_intent(&lower) {
-                    effective_refs.truncate(1);
-                    WorkflowKind::MossControl
-                } else if ref_count >= 1 {
-                    // MOSS T2I doesn't take multi-ref portraits; upgrade seamlessly to MiniMax H3 Edit!
-                    effective_refs.truncate(16);
-                    WorkflowKind::MinimaxImageEdit
-                } else {
-                    WorkflowKind::MossT2I
-                }
-            }
-            RequestedMode::DepthControl => {
-                if ref_count >= 1 {
-                    effective_refs.truncate(1);
-                    WorkflowKind::MossControl
-                } else {
-                    WorkflowKind::MossT2I
-                }
-            }
-            RequestedMode::BestImage => {
-                if ref_count >= 1 {
-                    effective_refs.truncate(16);
-                    WorkflowKind::MinimaxImageEdit
-                } else {
-                    WorkflowKind::MinimaxImageT2I
-                }
-            }
-            RequestedMode::Video => choose_video_workflow(&lower, &mut effective_refs),
-            RequestedMode::Auto => {
-                if wants_video {
-                    choose_video_workflow(&lower, &mut effective_refs)
-                } else if ref_count >= 1 {
-                    if ref_count == 1 && detect_depth_structure_intent(&lower) {
+        let workflow = if has_highlight_guide && ref_count >= 1 {
+            WorkflowKind::MinimaxImageEdit
+        } else {
+            match input.mode {
+                RequestedMode::FastImage => {
+                    if ref_count >= 1 && detect_depth_structure_intent(&lower) {
+                        effective_refs.truncate(1);
                         WorkflowKind::MossControl
-                    } else {
+                    } else if ref_count >= 1 {
+                        // MOSS T2I doesn't take multi-ref portraits; upgrade seamlessly to MiniMax H3 Edit!
                         effective_refs.truncate(16);
                         WorkflowKind::MinimaxImageEdit
+                    } else {
+                        WorkflowKind::MossT2I
                     }
-                } else if detect_fast_stylized_draft_intent(&lower) {
-                    WorkflowKind::MossT2I
-                } else {
-                    WorkflowKind::MinimaxImageT2I
+                }
+                RequestedMode::DepthControl => {
+                    if ref_count >= 1 {
+                        effective_refs.truncate(1);
+                        WorkflowKind::MossControl
+                    } else {
+                        WorkflowKind::MossT2I
+                    }
+                }
+                RequestedMode::BestImage => {
+                    if ref_count >= 1 {
+                        effective_refs.truncate(16);
+                        WorkflowKind::MinimaxImageEdit
+                    } else {
+                        WorkflowKind::MinimaxImageT2I
+                    }
+                }
+                RequestedMode::Video => {
+                    choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
+                }
+                RequestedMode::Auto => {
+                    if wants_video {
+                        choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
+                    } else if ref_count >= 1 {
+                        if ref_count == 1 && detect_depth_structure_intent(&lower) {
+                            WorkflowKind::MossControl
+                        } else {
+                            effective_refs.truncate(16);
+                            WorkflowKind::MinimaxImageEdit
+                        }
+                    } else if detect_fast_stylized_draft_intent(&lower) {
+                        WorkflowKind::MossT2I
+                    } else {
+                        WorkflowKind::MinimaxImageT2I
+                    }
                 }
             }
         };
+
+        let mut guide_pic_index: Option<usize> = None;
+        if has_highlight_guide
+            && workflow == WorkflowKind::MinimaxImageEdit
+            && let Some(ref guide) = input.highlight_guide_ref
+        {
+            effective_refs.push(guide.clone());
+            guide_pic_index = Some(effective_refs.len());
+        }
 
         let final_ref_count = effective_refs.len();
 
@@ -252,17 +338,23 @@ impl AiDirector {
         let enriched = maybe_llm_enriched.is_some();
         let working_prompt = maybe_llm_enriched.unwrap_or(base_prompt);
 
-        let final_prompt = match workflow {
-            WorkflowKind::MinimaxImageEdit | WorkflowKind::MinimaxVideoRef2VA => {
-                normalize_picture_tags(&working_prompt, final_ref_count)
+        let final_prompt = if let Some(guide_idx) = guide_pic_index {
+            build_highlighted_region_prompt(&working_prompt, final_ref_count - 1, guide_idx)
+        } else {
+            match workflow {
+                WorkflowKind::MinimaxImageEdit | WorkflowKind::MinimaxVideoRef2VA => {
+                    normalize_picture_tags(&working_prompt, final_ref_count)
+                }
+                _ => working_prompt,
             }
-            _ => working_prompt,
         };
 
         // 6. Compose transparent human-readable director rationale
         let mut reasons = Vec::new();
         reasons.push(format!("Selected {}", workflow.label()));
-        if inherited_thread_image {
+        if guide_pic_index.is_some() {
+            reasons.push("targeted highlighted region".to_string());
+        } else if inherited_thread_image {
             reasons.push("auto-linked previous chat image as reference".to_string());
         } else if final_ref_count > 0 {
             reasons.push(format!(
@@ -353,9 +445,149 @@ impl AiDirector {
             Some(content)
         }
     }
+
+    /// On-demand composer prompt polisher (`POST /api/polish-prompt`).
+    /// Uses `llama-swap` only when configured AND no ComfyUI GPU stack is currently warm/busy
+    /// (so polishing a prompt never evicts 50 GB of warm diffusion weights), otherwise falls back
+    /// to zero-VRAM deterministic photography/cinema polishing.
+    pub async fn polish_prompt(
+        &self,
+        cfg: &AppConfig,
+        raw_prompt: &str,
+        mode: RequestedMode,
+        ref_count: usize,
+        allow_llm: bool,
+    ) -> String {
+        let trimmed = raw_prompt.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let wants_video = mode == RequestedMode::Video
+            || (mode == RequestedMode::Auto && detect_video_intent(&lower));
+        let representative_wf = if wants_video {
+            if ref_count > 0 {
+                WorkflowKind::MinimaxVideoFL2VA
+            } else {
+                WorkflowKind::MinimaxVideoT2VA
+            }
+        } else if ref_count > 0 {
+            WorkflowKind::MinimaxImageEdit
+        } else if mode == RequestedMode::FastImage {
+            WorkflowKind::MossT2I
+        } else {
+            WorkflowKind::MinimaxImageT2I
+        };
+
+        if allow_llm
+            && let Some(llm_out) = self
+                .maybe_enrich_with_llama_swap(cfg, representative_wf, trimmed, ref_count)
+                .await
+        {
+            return llm_out;
+        }
+
+        polish_prompt_deterministic(trimmed, wants_video, ref_count)
+    }
 }
 
-fn choose_video_workflow(lower: &str, refs: &mut Vec<MediaAsset>) -> WorkflowKind {
+pub fn polish_prompt_deterministic(raw: &str, wants_video: bool, ref_count: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Normalize shorthand `@1`..`@16` into `<Picture 1>`..`<Picture 16>` when references are attached
+    let mut base = trimmed.to_string();
+    if ref_count > 0 {
+        for idx in (1..=ref_count.min(16)).rev() {
+            let at_tag = format!("@{idx}");
+            let pic_tag = format!("<Picture {idx}>");
+            if base.contains(&at_tag) {
+                base = base.replace(&at_tag, &pic_tag);
+            }
+        }
+    }
+
+    // Avoid bloating prompts that are already richly detailed
+    if base.chars().count() >= 220 {
+        return base;
+    }
+
+    let clean_core = base.trim_end_matches(['.', '!', ' ']);
+    let lower = clean_core.to_ascii_lowercase();
+
+    if wants_video {
+        let audio_cue = if lower.contains("rain") || lower.contains("storm") {
+            "natural rainfall and distant atmospheric thunder audio"
+        } else if lower.contains("ocean") || lower.contains("wave") || lower.contains("sea") {
+            "rolling surf, sea spray, and coastal wind audio"
+        } else if lower.contains("city") || lower.contains("street") || lower.contains("market") {
+            "layered urban ambience and subtle footsteps audio"
+        } else if lower.contains("forest") || lower.contains("wind") || lower.contains("mountain") {
+            "gentle wind and natural outdoor ambience audio"
+        } else if lower.contains("talk") || lower.contains("speak") || lower.contains("sing") {
+            "clear expressive voice and natural room acoustics"
+        } else {
+            "synchronized natural foley and ambient room sound"
+        };
+
+        if lower.contains("audio") || lower.contains("sound") {
+            format!(
+                "{clean_core}. Smooth cinematic camera movement, coherent physical motion, and consistent lighting across frames."
+            )
+        } else {
+            format!(
+                "{clean_core}. Smooth cinematic camera movement and natural physical motion, paired with {audio_cue}."
+            )
+        }
+    } else if ref_count > 0 {
+        let mentions_pic = lower.contains("<picture ");
+        let prefix = if mentions_pic {
+            clean_core.to_string()
+        } else if ref_count == 1 {
+            format!("Using <Picture 1> as reference, {clean_core}")
+        } else {
+            let tags: Vec<String> = (1..=ref_count.min(4))
+                .map(|i| format!("<Picture {i}>"))
+                .collect();
+            format!("Combining {}, {clean_core}", tags.join(" and "))
+        };
+        format!(
+            "{prefix}, preserving subject identity, natural lighting continuity, and seamless visual blending."
+        )
+    } else {
+        let is_stylized = [
+            "anime",
+            "manga",
+            "illustration",
+            "watercolor",
+            "oil painting",
+            "pixel art",
+            "sketch",
+            "3d render",
+            "comic",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+
+        if is_stylized {
+            format!(
+                "{clean_core}, expressive lighting, balanced composition, clean linework, and rich color harmony."
+            )
+        } else {
+            format!(
+                "{clean_core}, natural cinematic lighting, balanced composition, crisp focus, and authentic texture."
+            )
+        }
+    }
+}
+
+fn choose_video_workflow(
+    lower: &str,
+    pair_mode: VideoPairMode,
+    refs: &mut Vec<MediaAsset>,
+) -> WorkflowKind {
     match refs.len() {
         0 => WorkflowKind::MinimaxVideoT2VA,
         1 => {
@@ -367,13 +599,22 @@ fn choose_video_workflow(lower: &str, refs: &mut Vec<MediaAsset>) -> WorkflowKin
                 WorkflowKind::MinimaxVideoFL2VA
             }
         }
-        2 if (lower.contains("last frame")
-            || lower.contains("end frame")
-            || lower.contains("ending frame")
-            || lower.contains("morph into")
-            || lower.contains("transition to")) =>
-        {
-            WorkflowKind::MinimaxVideoFL2VA
+        2 => {
+            let explicit_cast_tags = (lower.contains("<picture 1>")
+                && lower.contains("<picture 2>"))
+                || (lower.contains("@1") && lower.contains("@2"));
+            let explicit_transition_words = lower.contains("last frame")
+                || lower.contains("end frame")
+                || lower.contains("ending frame")
+                || lower.contains("morph into")
+                || lower.contains("transition to");
+            match pair_mode {
+                VideoPairMode::StartEnd if !explicit_cast_tags => WorkflowKind::MinimaxVideoFL2VA,
+                VideoPairMode::Characters => WorkflowKind::MinimaxVideoRef2VA,
+                VideoPairMode::Auto if explicit_transition_words => WorkflowKind::MinimaxVideoFL2VA,
+                VideoPairMode::Auto if !explicit_cast_tags => WorkflowKind::MinimaxVideoFL2VA,
+                _ => WorkflowKind::MinimaxVideoRef2VA,
+            }
         }
         _ => {
             refs.truncate(9);
@@ -414,6 +655,12 @@ fn choose_dimensions(
         infer_aspect_from_text(lower)
     };
 
+    let wants_hd_video = workflow.is_video()
+        && (lower.contains("720p")
+            || lower.contains("1080p")
+            || lower.contains("hd video")
+            || lower.contains("high res"));
+
     let (w, h) = match (workflow, effective_preset) {
         (
             WorkflowKind::MinimaxImageT2I | WorkflowKind::MinimaxImageEdit,
@@ -432,6 +679,27 @@ fn choose_dimensions(
             AspectPreset::Portrait2x3,
         ) => (1216, 1792),
         (WorkflowKind::MinimaxImageT2I | WorkflowKind::MinimaxImageEdit, _) => (2048, 1152),
+
+        // Strix Halo balanced 540p video tier (~3.2x faster 3D spatiotemporal attention than 1344x768),
+        // stepping up to 768p HD automatically when requested ("720p" / "hd video").
+        (
+            WorkflowKind::MinimaxVideoT2VA
+            | WorkflowKind::MinimaxVideoFL2VA
+            | WorkflowKind::MinimaxVideoRef2VA,
+            AspectPreset::Square1x1,
+        ) if !wants_hd_video => (736, 736),
+        (
+            WorkflowKind::MinimaxVideoT2VA
+            | WorkflowKind::MinimaxVideoFL2VA
+            | WorkflowKind::MinimaxVideoRef2VA,
+            AspectPreset::Portrait9x16 | AspectPreset::Portrait2x3,
+        ) if !wants_hd_video => (544, 960),
+        (
+            WorkflowKind::MinimaxVideoT2VA
+            | WorkflowKind::MinimaxVideoFL2VA
+            | WorkflowKind::MinimaxVideoRef2VA,
+            _,
+        ) if !wants_hd_video => (960, 544),
 
         (_, AspectPreset::Square1x1) => (1024, 1024),
         (_, AspectPreset::Portrait9x16) => (768, 1344),
@@ -564,6 +832,17 @@ fn parse_duration_from_prompt(lower: &str) -> Option<f64> {
     None
 }
 
+pub fn build_highlighted_region_prompt(
+    user_instruction: &str,
+    user_ref_count: usize,
+    guide_pic_idx: usize,
+) -> String {
+    let normalized = normalize_picture_tags(user_instruction, user_ref_count.max(1));
+    format!(
+        "Use <Picture 1> as the clean source image and <Picture {guide_pic_idx}> solely as a location guide: apply the requested edit specifically inside the coral-red highlighted region shown in <Picture {guide_pic_idx}> ({normalized}). Keep everything outside that highlighted area identical to <Picture 1>, with no red highlight marks in the final image."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +859,7 @@ mod tests {
             duration_secs: None,
             byte_size: 1024,
             sha256: id.into(),
+            starred: false,
             created_at: "2026-12-09T00:00:00Z".into(),
         }
     }
@@ -599,8 +879,10 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![],
+                    highlight_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(42),
+                    video_pair_mode: VideoPairMode::Auto,
                 },
             )
             .await;
@@ -618,8 +900,10 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![],
+                    highlight_guide_ref: None,
                     latest_thread_image: Some(prev.clone()),
                     explicit_seed: Some(43),
+                    video_pair_mode: VideoPairMode::Auto,
                 },
             )
             .await;
@@ -640,14 +924,36 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![],
+                    highlight_guide_ref: None,
                     latest_thread_image: Some(prev),
                     explicit_seed: Some(44),
+                    video_pair_mode: VideoPairMode::Auto,
                 },
             )
             .await;
         assert_eq!(p3.workflow, WorkflowKind::MinimaxVideoFL2VA);
         assert!(p3.inherited_thread_image);
         assert_eq!(p3.video_frames, 175); // 7s -> 17*10 + 5 = 175
+        assert_eq!((p3.width, p3.height), (960, 544)); // Balanced 540p default (~3.2x faster on Strix Halo)
+
+        // 3b. Explicit "720p" video prompt steps up to 1344x768 HD tier
+        let p3_hd = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "720p ocean storm video with crashing waves".into(),
+                    mode: RequestedMode::Video,
+                    aspect: AspectPreset::Widescreen16x9,
+                    requested_duration_secs: Some(5.0),
+                    explicit_refs: vec![],
+                    highlight_guide_ref: None,
+                    latest_thread_image: None,
+                    explicit_seed: Some(440),
+                    video_pair_mode: VideoPairMode::Auto,
+                },
+            )
+            .await;
+        assert_eq!((p3_hd.width, p3_hd.height), (1344, 768));
 
         // 4. Multi-ref character video -> Ref2VA
         let p4 = director
@@ -659,8 +965,10 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("a"), dummy_asset("b")],
+                    highlight_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(45),
+                    video_pair_mode: VideoPairMode::Auto,
                 },
             )
             .await;
@@ -668,5 +976,94 @@ mod tests {
         assert!(p4.final_prompt.contains("<Picture 1>"));
         assert!(p4.final_prompt.contains("<Picture 2>"));
         assert_eq!(p4.video_frames, 124);
+
+        // 5. Two frames in Video mode default cleanly to Start -> End keyframe transition (FL2VA),
+        //    and switch to Ref2VA when VideoPairMode::Characters is chosen.
+        let p5_transition = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "Smooth camera push from daytime to starry night".into(),
+                    mode: RequestedMode::Video,
+                    aspect: AspectPreset::Auto,
+                    requested_duration_secs: Some(5.0),
+                    explicit_refs: vec![dummy_asset("start"), dummy_asset("end")],
+                    highlight_guide_ref: None,
+                    latest_thread_image: None,
+                    explicit_seed: Some(46),
+                    video_pair_mode: VideoPairMode::StartEnd,
+                },
+            )
+            .await;
+        assert_eq!(p5_transition.workflow, WorkflowKind::MinimaxVideoFL2VA);
+        assert_eq!(p5_transition.effective_refs.len(), 2);
+
+        let p5_cast = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "Two friends talking at a cafe table".into(),
+                    mode: RequestedMode::Video,
+                    aspect: AspectPreset::Auto,
+                    requested_duration_secs: Some(5.0),
+                    explicit_refs: vec![dummy_asset("char1"), dummy_asset("char2")],
+                    highlight_guide_ref: None,
+                    latest_thread_image: None,
+                    explicit_seed: Some(47),
+                    video_pair_mode: VideoPairMode::Characters,
+                },
+            )
+            .await;
+        assert_eq!(p5_cast.workflow, WorkflowKind::MinimaxVideoRef2VA);
+
+        // 6. Highlighted region marker binds [clean_photo, red_highlighted_guide] into MiniMaxImageEdit
+        let p6_highlight = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "replace this sign with a wooden bakery signboard".into(),
+                    mode: RequestedMode::Auto,
+                    aspect: AspectPreset::Auto,
+                    requested_duration_secs: None,
+                    explicit_refs: vec![dummy_asset("clean_photo")],
+                    highlight_guide_ref: Some(dummy_asset("highlighted_guide")),
+                    latest_thread_image: None,
+                    explicit_seed: Some(48),
+                    video_pair_mode: VideoPairMode::Auto,
+                },
+            )
+            .await;
+        assert_eq!(p6_highlight.workflow, WorkflowKind::MinimaxImageEdit);
+        assert_eq!(p6_highlight.effective_refs.len(), 2);
+        assert!(p6_highlight.final_prompt.contains("<Picture 1>"));
+        assert!(p6_highlight.final_prompt.contains("<Picture 2>"));
+        assert!(
+            p6_highlight
+                .final_prompt
+                .contains("coral-red highlighted region")
+        );
+    }
+
+    #[test]
+    fn deterministic_prompt_polisher_adapts_to_photo_stylized_edit_and_video() {
+        // 1. Short photoreal prompt
+        let photo = polish_prompt_deterministic("mountain cabin at dusk", false, 0);
+        assert!(photo.contains("mountain cabin at dusk"));
+        assert!(photo.contains("natural cinematic lighting"));
+
+        // 2. Stylized anime prompt avoids forcing camera/photo cliches
+        let anime = polish_prompt_deterministic("anime girl reading by window", false, 0);
+        assert!(anime.contains("clean linework"));
+
+        // 3. Multi-reference edit normalizes @1/@2 and preserves identity
+        let edit = polish_prompt_deterministic("put @1 in the coat from @2", false, 2);
+        assert!(edit.contains("<Picture 1>"));
+        assert!(edit.contains("<Picture 2>"));
+        assert!(edit.contains("preserving subject identity"));
+
+        // 4. Video+Audio adds motion & context-aware audio cues
+        let video = polish_prompt_deterministic("waves hitting dark cliffs", true, 0);
+        assert!(video.contains("Smooth cinematic camera movement"));
+        assert!(video.contains("surf"));
     }
 }

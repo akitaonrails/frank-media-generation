@@ -31,7 +31,46 @@ pub struct MediaAsset {
     pub duration_secs: Option<f64>,
     pub byte_size: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub starred: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GalleryFilter {
+    All,
+    Starred,
+    Images,
+    Videos,
+}
+
+impl GalleryFilter {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "starred" | "favorites" => Self::Starred,
+            "images" | "image" => Self::Images,
+            "videos" | "video" => Self::Videos,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Starred => "starred",
+            Self::Images => "images",
+            Self::Videos => "videos",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalleryItem {
+    pub asset: MediaAsset,
+    pub thread_id: String,
+    pub prompt: String,
+    pub workflow_used: Option<String>,
+    pub stack_used: Option<String>,
 }
 
 impl MediaAsset {
@@ -180,6 +219,20 @@ impl Db {
                 PRIMARY KEY (message_id, ord)
             );",
         )?;
+
+        // Idempotent schema evolution: add `starred` column on `assets` if missing
+        let has_starred: bool = conn
+            .prepare("PRAGMA table_info(assets)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|col| col == "starred");
+        if !has_starred {
+            conn.execute(
+                "ALTER TABLE assets ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -280,7 +333,7 @@ impl Db {
     pub fn find_asset_by_sha256(&self, sha256: &str, kind: &str) -> Result<Option<MediaAsset>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.query_row(
-            "SELECT id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at
+            "SELECT id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at, starred
              FROM assets WHERE sha256 = ?1 AND kind = ?2 LIMIT 1",
             params![sha256, kind],
             Self::map_asset_row,
@@ -292,7 +345,7 @@ impl Db {
     pub fn get_asset(&self, id: &str) -> Result<Option<MediaAsset>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.query_row(
-            "SELECT id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at
+            "SELECT id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at, starred
              FROM assets WHERE id = ?1",
             params![id],
             Self::map_asset_row,
@@ -314,8 +367,8 @@ impl Db {
     pub fn insert_asset(&self, asset: &MediaAsset) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO assets (id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO assets (id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, starred, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 asset.id,
                 asset.kind,
@@ -327,10 +380,80 @@ impl Db {
                 asset.duration_secs,
                 asset.byte_size as i64,
                 asset.sha256,
+                i64::from(asset.starred),
                 asset.created_at,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn toggle_asset_star(&self, asset_id: &str) -> Result<Option<bool>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cur: Option<i64> = conn
+            .query_row(
+                "SELECT starred FROM assets WHERE id = ?1",
+                params![asset_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(c) = cur else {
+            return Ok(None);
+        };
+        let next = if c == 0 { 1 } else { 0 };
+        conn.execute(
+            "UPDATE assets SET starred = ?1 WHERE id = ?2",
+            params![next, asset_id],
+        )?;
+        Ok(Some(next != 0))
+    }
+
+    pub fn list_gallery_items(
+        &self,
+        filter: GalleryFilter,
+        search_query: &str,
+    ) -> Result<Vec<GalleryItem>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.kind, a.rel_path, a.mime_type, a.original_name, a.width, a.height,
+                    a.duration_secs, a.byte_size, a.sha256, a.created_at, a.starred,
+                    m.thread_id, m.prompt, m.workflow_used, m.stack_used
+             FROM messages m
+             JOIN assets a ON a.id = m.output_asset_id
+             WHERE m.role = 'assistant' AND m.status = 'completed'
+             ORDER BY m.created_at DESC
+             LIMIT 150",
+        )?;
+
+        let needle = search_query.trim().to_ascii_lowercase();
+        let rows = stmt.query_map([], |row| {
+            let asset = Self::map_asset_row(row)?;
+            Ok(GalleryItem {
+                asset,
+                thread_id: row.get(12)?,
+                prompt: row.get(13)?,
+                workflow_used: row.get(14)?,
+                stack_used: row.get(15)?,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for r in rows {
+            let item = r?;
+            let passes_filter = match filter {
+                GalleryFilter::All => true,
+                GalleryFilter::Starred => item.asset.starred,
+                GalleryFilter::Images => !item.asset.is_video(),
+                GalleryFilter::Videos => item.asset.is_video(),
+            };
+            if !passes_filter {
+                continue;
+            }
+            if !needle.is_empty() && !item.prompt.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            items.push(item);
+        }
+        Ok(items)
     }
 
     pub fn create_generation_turn(&self, turn: &NewGenerationTurn) -> Result<TurnIds> {
@@ -500,10 +623,22 @@ impl Db {
         Ok(())
     }
 
+    pub fn cancel_assistant_message(&self, assistant_message_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE messages
+             SET status = 'canceled',
+                 error_text = NULL
+             WHERE id = ?1",
+            params![assistant_message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn latest_thread_image_asset(&self, thread_id: &str) -> Result<Option<MediaAsset>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.query_row(
-            "SELECT a.id, a.kind, a.rel_path, a.mime_type, a.original_name, a.width, a.height, a.duration_secs, a.byte_size, a.sha256, a.created_at
+            "SELECT a.id, a.kind, a.rel_path, a.mime_type, a.original_name, a.width, a.height, a.duration_secs, a.byte_size, a.sha256, a.created_at, a.starred
              FROM messages m
              JOIN assets a ON a.id = m.output_asset_id
              WHERE m.thread_id = ?1 AND m.status = 'completed' AND a.kind = 'generated_image'
@@ -581,7 +716,7 @@ impl Db {
         drop(stmt);
 
         let mut ref_stmt = conn.prepare(
-            "SELECT a.id, a.kind, a.rel_path, a.mime_type, a.original_name, a.width, a.height, a.duration_secs, a.byte_size, a.sha256, a.created_at
+            "SELECT a.id, a.kind, a.rel_path, a.mime_type, a.original_name, a.width, a.height, a.duration_secs, a.byte_size, a.sha256, a.created_at, a.starred
              FROM message_refs mr
              JOIN assets a ON a.id = mr.asset_id
              WHERE mr.message_id = ?1
@@ -592,7 +727,7 @@ impl Db {
         for raw in raws {
             let output_asset = if let Some(ref aid) = raw.output_asset_id {
                 conn.query_row(
-                    "SELECT id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at
+                    "SELECT id, kind, rel_path, mime_type, original_name, width, height, duration_secs, byte_size, sha256, created_at, starred
                      FROM assets WHERE id = ?1",
                     params![aid],
                     Self::map_asset_row,
@@ -655,6 +790,7 @@ impl Db {
 
     fn map_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaAsset> {
         let byte_size: i64 = row.get(8)?;
+        let starred_int: i64 = row.get(11).unwrap_or(0);
         Ok(MediaAsset {
             id: row.get(0)?,
             kind: row.get(1)?,
@@ -666,7 +802,142 @@ impl Db {
             duration_secs: row.get(7)?,
             byte_size: byte_size.max(0) as u64,
             sha256: row.get(9)?,
+            starred: starred_int != 0,
             created_at: row.get(10)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_and_favorites_filter_and_toggle_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("frank-dbtest-{}.sqlite3", Uuid::new_v4()));
+        let db = Db::open(&tmp).unwrap();
+        let thread = db.create_thread("Gallery Test").unwrap();
+
+        let img_asset = MediaAsset {
+            id: "img1".into(),
+            kind: "generated_image".into(),
+            rel_path: "outputs/img1.png".into(),
+            mime_type: "image/png".into(),
+            original_name: "img1.png".into(),
+            width: 1344,
+            height: 768,
+            duration_secs: None,
+            byte_size: 2048,
+            sha256: "sha_img1".into(),
+            starred: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let vid_asset = MediaAsset {
+            id: "vid1".into(),
+            kind: "generated_video".into(),
+            rel_path: "outputs/vid1.mp4".into(),
+            mime_type: "video/mp4".into(),
+            original_name: "vid1.mp4".into(),
+            width: 1344,
+            height: 768,
+            duration_secs: Some(5.2),
+            byte_size: 8192,
+            sha256: "sha_vid1".into(),
+            starred: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        db.insert_asset(&img_asset).unwrap();
+        db.insert_asset(&vid_asset).unwrap();
+
+        let t1 = db
+            .create_generation_turn(&NewGenerationTurn {
+                thread_id: thread.id.clone(),
+                prompt: "Sunset cabin in snow".into(),
+                mode_requested: "fast_image".into(),
+                aspect_requested: "16:9".into(),
+                duration_secs: None,
+                reference_asset_ids: vec![],
+                job_id: "j1".into(),
+            })
+            .unwrap();
+        db.complete_assistant_message(&AssistantCompletion {
+            assistant_message_id: t1.assistant_message_id,
+            enhanced_prompt: "Sunset cabin in snow".into(),
+            workflow_used: "moss_t2i".into(),
+            stack_used: "moss-image".into(),
+            director_notes: "Fast Draft".into(),
+            output_asset_id: "img1".into(),
+            seed: 10,
+            steps: 8,
+            elapsed_ms: 1200,
+        })
+        .unwrap();
+
+        let t2 = db
+            .create_generation_turn(&NewGenerationTurn {
+                thread_id: thread.id.clone(),
+                prompt: "Ocean waves crashing".into(),
+                mode_requested: "video".into(),
+                aspect_requested: "16:9".into(),
+                duration_secs: Some(5.2),
+                reference_asset_ids: vec![],
+                job_id: "j2".into(),
+            })
+            .unwrap();
+        db.complete_assistant_message(&AssistantCompletion {
+            assistant_message_id: t2.assistant_message_id,
+            enhanced_prompt: "Ocean waves crashing".into(),
+            workflow_used: "minimax_video_t2va".into(),
+            stack_used: "minimax".into(),
+            director_notes: "Video".into(),
+            output_asset_id: "vid1".into(),
+            seed: 11,
+            steps: 8,
+            elapsed_ms: 4500,
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.list_gallery_items(GalleryFilter::All, "").unwrap().len(),
+            2
+        );
+        assert_eq!(
+            db.list_gallery_items(GalleryFilter::Images, "")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_gallery_items(GalleryFilter::Videos, "")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_gallery_items(GalleryFilter::Starred, "")
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Star img1 and filter by Starred + search query
+        assert_eq!(db.toggle_asset_star("img1").unwrap(), Some(true));
+        let starred = db
+            .list_gallery_items(GalleryFilter::Starred, "cabin")
+            .unwrap();
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0].asset.id, "img1");
+        assert!(starred[0].asset.starred);
+
+        // Unstar toggles back to false
+        assert_eq!(db.toggle_asset_star("img1").unwrap(), Some(false));
+        assert_eq!(
+            db.list_gallery_items(GalleryFilter::Starred, "")
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

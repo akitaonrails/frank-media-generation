@@ -8,7 +8,7 @@ use std::{
 use frank_media_generation::{
     build_app,
     config::{AppConfig, BackendMode},
-    director::{AspectPreset, RequestedMode},
+    director::{AspectPreset, RequestedMode, VideoPairMode},
     orchestrator::{JobPhase, SubmitGenerationRequest},
 };
 use futures_util::SinkExt;
@@ -89,7 +89,7 @@ async fn spawn_fake_comfy_server() -> (String, Arc<Mutex<MockComfyState>>) {
                         None,
                     )
                     .await;
-                    // Send a couple of progress frames then keep open briefly
+                    // Send a step progress frame + binary PNG preview frame, then completion
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let _ = ws
                         .send(Message::Text(
@@ -98,7 +98,12 @@ async fn spawn_fake_comfy_server() -> (String, Arc<Mutex<MockComfyState>>) {
                                 .into(),
                         ))
                         .await;
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let mut preview_bin = Vec::new();
+                    preview_bin.extend_from_slice(&1u32.to_be_bytes()); // PREVIEW_IMAGE
+                    preview_bin.extend_from_slice(&2u32.to_be_bytes()); // PNG
+                    preview_bin.extend_from_slice(&tiny_png());
+                    let _ = ws.send(Message::Binary(preview_bin.into())).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
                     let _ = ws
                         .send(Message::Text(
                             json!({"type": "execution_success", "data": {}})
@@ -310,6 +315,27 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
     let ref1_id = uploaded_assets[0]["id"].as_str().unwrap().to_string();
     let ref2_id = uploaded_assets[1]["id"].as_str().unwrap().to_string();
 
+    // Verify `/api/polish-prompt` expands prompt cleanly while normalizing @1/@2 references
+    let polish_json: Value = client
+        .post(format!("{base}/api/polish-prompt"))
+        .json(&json!({
+            "prompt": "put @1 in jacket from @2",
+            "mode": "best_image",
+            "ref_count": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(polish_json["ok"], true);
+    let polished_text = polish_json["polished"].as_str().unwrap();
+    assert!(polished_text.contains("<Picture 1>"));
+    assert!(polished_text.contains("<Picture 2>"));
+
     // 3. Enqueue a 2-reference MiniMax H3 Image Edit generation
     let thread = orch.db.ensure_default_thread().unwrap();
     let (job_id, _) = orch
@@ -320,17 +346,39 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             aspect: AspectPreset::Auto,
             duration_secs: None,
             reference_asset_ids: vec![ref1_id, ref2_id],
+            highlight_guide_asset_id: None,
             explicit_seed: Some(12345),
+            video_pair_mode: VideoPairMode::Auto,
         })
         .await
         .unwrap();
 
-    // Wait for completion via watch channel
+    // Wait for completion via watch channel (verifying binary WS live preview frame arrived mid-flight)
     let mut rx = orch.subscribe_job(&job_id).unwrap();
-    while !rx.borrow_and_update().phase.is_terminal() {
+    let mut saw_preview = false;
+    loop {
+        let snap = rx.borrow_and_update().clone();
+        if snap
+            .preview_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        {
+            saw_preview = true;
+        }
+        if snap.phase.is_terminal() {
+            break;
+        }
         rx.changed().await.unwrap();
     }
+    assert!(
+        saw_preview,
+        "expected binary WS preview frame during generation"
+    );
     assert_eq!(rx.borrow().phase, JobPhase::Completed);
+    assert!(
+        rx.borrow().preview_data_url.is_none(),
+        "preview bytes must be cleared after completion"
+    );
 
     // 4. Enqueue a conversational follow-up "Animate this" (auto-inherits generated image into FL2VA video!)
     let (vid_job_id, _) = orch
@@ -341,7 +389,9 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             aspect: AspectPreset::Auto,
             duration_secs: Some(5.0),
             reference_asset_ids: vec![],
+            highlight_guide_asset_id: None,
             explicit_seed: Some(54321),
+            video_pair_mode: VideoPairMode::Auto,
         })
         .await
         .unwrap();
@@ -366,6 +416,33 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
         .await
         .unwrap();
     assert!(!served_vid.is_empty());
+
+    // 5. Star the generated video and verify `/?view=gallery&filter=starred` lists it!
+    let star_json: Value = client
+        .post(format!("{base}/api/assets/star"))
+        .json(&json!({ "asset_id": vid_asset.id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(star_json["starred"], true);
+
+    let gallery_html = client
+        .get(format!("{base}/?view=gallery&filter=starred"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(gallery_html.contains("Media Gallery"));
+    assert!(gallery_html.contains("Animate this with slow camera push"));
 
     // Verify ComfyUI received 2 prompts (1st: MiniMaxH3ImageConditioning with 2 autogrow refs; 2nd: MiniMaxH3ImageToVideo FL2VA)
     // AND received `/free` when switching from minimax-image stack to minimax video stack!

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     app::AnyhowTopcoatExt,
     db::MediaAsset,
-    director::{AspectPreset, RequestedMode},
+    director::{AspectPreset, RequestedMode, VideoPairMode},
     orchestrator::{GpuStatusSnapshot, MediaOrchestrator, SubmitGenerationRequest},
 };
 
@@ -120,6 +120,7 @@ pub async fn upload_references(cx: &Cx, mut multipart: Multipart) -> Result<Json
             duration_secs: None,
             byte_size: bytes.len() as u64,
             sha256,
+            starred: false,
             created_at: Utc::now().to_rfc3339(),
         };
         orch.db.insert_asset(&asset).tc()?;
@@ -154,7 +155,11 @@ pub struct GenerateForm {
     #[serde(default)]
     pub ref_ids: String,
     #[serde(default)]
+    pub highlight_guide_id: String,
+    #[serde(default)]
     pub seed: String,
+    #[serde(default)]
+    pub video_pair: String,
 }
 
 #[route(POST "/api/generate")]
@@ -187,6 +192,15 @@ pub async fn generate_turn(cx: &Cx, Form(form): Form<GenerateForm>) -> Result<Se
 
     let duration_secs = form.duration.trim().parse::<f64>().ok();
     let explicit_seed = form.seed.trim().parse::<u64>().ok();
+    let video_pair_mode = VideoPairMode::parse(&form.video_pair);
+    let highlight_guide_asset_id = {
+        let trimmed = form.highlight_guide_id.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
 
     let _ = orch
         .enqueue_generation(SubmitGenerationRequest {
@@ -196,7 +210,9 @@ pub async fn generate_turn(cx: &Cx, Form(form): Form<GenerateForm>) -> Result<Se
             aspect,
             duration_secs,
             reference_asset_ids: ref_ids,
+            highlight_guide_asset_id,
             explicit_seed,
+            video_pair_mode,
         })
         .await
         .tc()?;
@@ -252,6 +268,89 @@ pub async fn free_gpu_route(cx: &Cx, Form(form): Form<FreeGpuForm>) -> Result<Se
 pub async fn free_gpu_rpc(cx: &Cx) -> Result<String> {
     let orch = context::<Arc<MediaOrchestrator>>(cx).clone();
     orch.free_gpu_now().await.tc()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelJobPayload {
+    pub job_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CancelJobResponse {
+    pub ok: bool,
+    pub canceled: bool,
+}
+
+#[route(POST "/api/jobs/cancel")]
+pub async fn cancel_job_route(
+    cx: &Cx,
+    Json(payload): Json<CancelJobPayload>,
+) -> Result<Json<CancelJobResponse>> {
+    let orch = context::<Arc<MediaOrchestrator>>(cx).clone();
+    let job_id = payload.job_id.trim();
+    if job_id.is_empty() {
+        return Err(bad_request("Missing job_id").into());
+    }
+    let canceled = orch.cancel_job(job_id).await.tc()?;
+    Ok(Json(CancelJobResponse { ok: true, canceled }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PolishPromptPayload {
+    pub prompt: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub ref_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PolishPromptResponse {
+    pub ok: bool,
+    pub polished: String,
+}
+
+#[route(POST "/api/polish-prompt")]
+pub async fn polish_prompt_route(
+    cx: &Cx,
+    Json(payload): Json<PolishPromptPayload>,
+) -> Result<Json<PolishPromptResponse>> {
+    let orch = context::<Arc<MediaOrchestrator>>(cx).clone();
+    if payload.prompt.trim().is_empty() {
+        return Err(bad_request("Write a few words first to polish").into());
+    }
+    let mode = RequestedMode::parse(&payload.mode);
+    let polished = orch
+        .polish_prompt(&payload.prompt, mode, payload.ref_count.min(16))
+        .await;
+    Ok(Json(PolishPromptResponse { ok: true, polished }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToggleStarPayload {
+    pub asset_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToggleStarResponse {
+    pub ok: bool,
+    pub starred: bool,
+}
+
+#[route(POST "/api/assets/star")]
+pub async fn toggle_star_route(
+    cx: &Cx,
+    Json(payload): Json<ToggleStarPayload>,
+) -> Result<Json<ToggleStarResponse>> {
+    let orch = context::<Arc<MediaOrchestrator>>(cx).clone();
+    let id = payload.asset_id.trim();
+    if id.is_empty() {
+        return Err(bad_request("Missing asset_id").into());
+    }
+    let Some(starred) = orch.db.toggle_asset_star(id).tc()? else {
+        return Err(bad_request("Asset not found").into());
+    };
+    Ok(Json(ToggleStarResponse { ok: true, starred }))
 }
 
 fn detect_ext_and_mime<'a>(filename: &str, content_type: &str) -> (&'a str, &'a str) {

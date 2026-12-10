@@ -185,7 +185,7 @@ impl AppConfig {
         let idle_ttl_secs = env::var("IDLE_TTL_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(600);
+            .unwrap_or(1800); // Keep warm 46-52 GB weights in VRAM for 30m between conversational turns
         let startup_timeout_secs = env::var("STARTUP_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -193,7 +193,7 @@ impl AppConfig {
         let generation_timeout_secs = env::var("GENERATION_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1800);
+            .unwrap_or(3600); // First cold NFS model load (~52 GB) + 124-frame video diffusion can exceed 30m
 
         let llama_swap_url = env::var("LLAMA_SWAP_URL")
             .ok()

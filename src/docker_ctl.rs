@@ -81,12 +81,38 @@ pub fn read_amd_vram() -> VramReading {
     best
 }
 
+/// Read AMD GPU compute utilization (`0..=100`) from `/sys/class/drm/card*/device/gpu_busy_percent`.
+pub fn read_amd_gpu_busy_percent() -> Option<u32> {
+    let entries = fs::read_dir(Path::new("/sys/class/drm")).ok()?;
+    let mut best: Option<u32> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let path = entry.path().join("device").join("gpu_busy_percent");
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(pct) = raw.trim().parse::<u32>()
+        {
+            best = Some(best.map_or(pct, |cur| cur.max(pct)));
+        }
+    }
+    best
+}
+
 /// Strictly scoped Docker Engine Unix-socket client.
 /// Accepts ONLY the typed `StackKind` enum so no non-ComfyUI container on the host
 /// can ever be inspected, started, stopped, or recreated.
 #[derive(Clone)]
 pub struct DockerController {
     sock_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupProgress {
+    pub detail: String,
+    pub sub_percent: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,14 +223,14 @@ impl DockerController {
         Ok(())
     }
 
-    /// Fetch the most informative recent log line (e.g., `[DL] diffusion_models/...` during first-boot
-    /// model download or ComfyUI startup message).
-    pub async fn latest_status_log(&self, stack: StackKind) -> Option<String> {
+    /// Fetch structured startup/download progress from the container's recent logs
+    /// (splitting `\r` carriage-return updates from `curl` and filtering out ASCII table headers).
+    pub async fn latest_startup_progress(&self, stack: StackKind) -> Option<StartupProgress> {
         if !self.socket_exists() {
             return None;
         }
         let path = format!(
-            "/containers/{}/logs?stdout=1&stderr=1&tail=20",
+            "/containers/{}/logs?stdout=1&stderr=1&tail=40",
             stack.container_name()
         );
         let (status, raw) = self.unix_request("GET", &path, None).await.ok()?;
@@ -212,20 +238,7 @@ impl DockerController {
             return None;
         }
         let text = decode_docker_log_frames(&raw);
-        text.lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| {
-                !line.is_empty()
-                    && (line.contains("[DL]")
-                        || line.contains("[OK]")
-                        || line.contains("[WARN]")
-                        || line.contains("Checking model")
-                        || line.contains("Starting server")
-                        || line.contains("To see the GUI")
-                        || line.contains('%'))
-            })
-            .map(|s| s.chars().take(120).collect())
+        parse_startup_log(&text)
     }
 
     /// Recreate a pruned ComfyUI container matching `/var/opt/docker/ai/comfyui/docker-compose.yml`
@@ -261,6 +274,18 @@ impl DockerController {
 
         let payload = json!({
             "Image": stack.image_name(),
+            "Cmd": [
+                "python",
+                "main.py",
+                "--listen",
+                "0.0.0.0",
+                "--port",
+                "8188",
+                "--enable-cors-header",
+                "--preview-method",
+                "auto",
+                "--disable-mmap"
+            ],
             "Env": env_list,
             "Labels": labels,
             "ExposedPorts": {
@@ -415,5 +440,279 @@ fn decode_docker_log_frames(mut raw: &[u8]) -> String {
         String::from_utf8_lossy(&out).into_owned()
     } else {
         String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+pub fn parse_startup_log(text: &str) -> Option<StartupProgress> {
+    let mut active_dl_file: Option<String> = None;
+    let mut latest: Option<StartupProgress> = None;
+
+    for raw_seg in text.split(['\n', '\r']) {
+        let seg = raw_seg.trim().trim_start_matches('─').trim();
+        if seg.is_empty() || is_curl_header_line(seg) {
+            continue;
+        }
+
+        if let Some((_, rest)) = seg.split_once("[DL]") {
+            let file = model_basename(rest);
+            active_dl_file = Some(file.clone());
+            latest = Some(StartupProgress {
+                detail: format!("Downloading {file}…"),
+                sub_percent: Some(0),
+            });
+            continue;
+        }
+
+        if let Some((_, rest)) = seg.split_once("[OK]") {
+            let file = model_basename(rest);
+            active_dl_file = None;
+            latest = Some(StartupProgress {
+                detail: format!("Verified model {file}"),
+                sub_percent: None,
+            });
+            continue;
+        }
+
+        if let Some((_, rest)) = seg.split_once("[WARN]") {
+            let msg = rest.trim();
+            active_dl_file = None;
+            if !msg.is_empty() {
+                latest = Some(StartupProgress {
+                    detail: msg.chars().take(120).collect(),
+                    sub_percent: None,
+                });
+            }
+            continue;
+        }
+
+        if seg.contains("Checking model files") {
+            latest = Some(StartupProgress {
+                detail: "Checking local model weights…".to_string(),
+                sub_percent: Some(0),
+            });
+            continue;
+        }
+
+        if let Some(curl_prog) = parse_curl_progress_row(seg, active_dl_file.as_deref()) {
+            latest = Some(curl_prog);
+            continue;
+        }
+
+        if seg.contains("Starting server") || seg.contains("To see the GUI") {
+            active_dl_file = None;
+            latest = Some(StartupProgress {
+                detail: "ComfyUI ROCm server ready".to_string(),
+                sub_percent: Some(100),
+            });
+        } else if seg.contains("Import times for custom nodes")
+            || seg.contains("Prestartup times")
+            || seg.contains("Loading custom nodes")
+        {
+            active_dl_file = None;
+            latest = Some(StartupProgress {
+                detail: "Loading ComfyUI ROCm custom nodes…".to_string(),
+                sub_percent: Some(90),
+            });
+        } else if seg.contains("Total VRAM")
+            || seg.contains("pytorch version")
+            || seg.contains("Set vram state")
+        {
+            active_dl_file = None;
+            latest = Some(StartupProgress {
+                detail: "Initializing ROCm PyTorch runtime on GPU…".to_string(),
+                sub_percent: Some(82),
+            });
+        }
+    }
+
+    latest
+}
+
+fn is_curl_header_line(seg: &str) -> bool {
+    (seg.contains("% Total") && seg.contains("% Received"))
+        || seg.contains("% Xferd")
+        || (seg.starts_with("Dload") && seg.contains("Upload") && seg.contains("Speed"))
+}
+
+fn model_basename(raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Parses a complete 12-column `curl` stderr progress row:
+/// `42 19.5G   42 8436M    0     0  40.8M      0  0:08:09  0:03:26  0:04:43 42.4M`
+fn parse_curl_progress_row(seg: &str, active_file: Option<&str>) -> Option<StartupProgress> {
+    let cols: Vec<&str> = seg.split_whitespace().collect();
+    if cols.len() != 12 {
+        return None;
+    }
+    let pct = cols[0].parse::<u32>().ok()?;
+    let dl_pct = cols[2].parse::<u32>().ok()?;
+    if pct > 100 || dl_pct > 100 {
+        return None;
+    }
+    if !(cols[8].contains(':') || cols[8].contains("--"))
+        || !(cols[10].contains(':') || cols[10].contains("--"))
+    {
+        return None;
+    }
+
+    let label = active_file.unwrap_or("model weights");
+    let total_raw = cols[1];
+
+    // Ignore initial 0-byte handshake or small HTTP 302 redirect responses (e.g. 1142-byte HF redirect)
+    if total_raw == "0" || total_raw.parse::<u64>().is_ok_and(|bytes| bytes < 65_536) {
+        return Some(StartupProgress {
+            detail: format!("Connecting to download {label}…"),
+            sub_percent: Some(0),
+        });
+    }
+
+    let total_human = humanize_curl_size(total_raw);
+    if pct >= 100 {
+        return Some(StartupProgress {
+            detail: format!("Verifying downloaded {label} ({total_human})…"),
+            sub_percent: Some(100),
+        });
+    }
+
+    let recv_human = humanize_curl_size(cols[3]);
+    let speed_raw = if cols[11] != "0" { cols[11] } else { cols[6] };
+    let speed_human = format!("{}/s", humanize_curl_size(speed_raw));
+    let eta_raw = cols[10];
+
+    let detail = if eta_raw != "--:--:--" {
+        format!(
+            "Downloading {label} — {pct}% ({recv_human} / {total_human} @ {speed_human}, ETA {eta_raw})"
+        )
+    } else {
+        format!("Downloading {label} — {pct}% ({recv_human} / {total_human} @ {speed_human})")
+    };
+
+    Some(StartupProgress {
+        detail,
+        sub_percent: Some(pct),
+    })
+}
+
+fn humanize_curl_size(token: &str) -> String {
+    let t = token.trim();
+    if t.len() < 2 {
+        return format!("{t} B");
+    }
+    let (num_part, suffix) = t.split_at(t.len() - 1);
+    let Ok(val) = num_part.parse::<f64>() else {
+        return t.to_string();
+    };
+    match suffix {
+        "k" | "K" => {
+            if val >= 1024.0 {
+                format!("{:.1} MB", val / 1024.0)
+            } else {
+                format!("{val:.0} KB")
+            }
+        }
+        "M" => {
+            if val >= 1024.0 {
+                format!("{:.1} GB", val / 1024.0)
+            } else {
+                format!("{val:.1} MB")
+            }
+        }
+        "G" => format!("{val:.1} GB"),
+        "T" => format!("{val:.2} TB"),
+        _ => {
+            if let Ok(bytes) = t.parse::<u64>() {
+                if bytes >= 1024 * 1024 {
+                    format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
+                } else if bytes >= 1024 {
+                    format!("{:.0} KB", (bytes as f64) / 1024.0)
+                } else {
+                    format!("{bytes} B")
+                }
+            } else {
+                t.to_string()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_log_filters_curl_header_and_parses_cr_progress_and_truncated_tail() {
+        // Real Docker socket capture from comfyui-minimax including UTF-8 box-drawing,
+        // curl's `% Total` header, 1194-byte HF 302 redirect, `\r` ticks, and a half-flushed trailing chunk.
+        let sample = concat!(
+            "──── Checking model files\n",
+            " [OK]  text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors\n",
+            " [DL]  diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors\n",
+            "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n",
+            "                                 Dload  Upload   Total   Spent    Left  Speed\n",
+            "\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0",
+            "\r100  1194  100  1194    0     0   7916      0 --:--:-- --:--:-- --:--:--  7960\n",
+            "\r 41 19.5G   41 8392M    0     0  40.8M      0  0:08:09  0:03:25  0:04:44 42.4M",
+            "\r 42 19.5G   42 8436M    0     0  40.8M      0  0:08:09  0:03:26  0:04:43 42.4M",
+            "\r 42 19.5G   42 8477M    0     "
+        );
+
+        let parsed = parse_startup_log(sample).expect("parsed startup progress");
+        assert_eq!(parsed.sub_percent, Some(42));
+        assert!(
+            !parsed.detail.contains("% Total"),
+            "must never leak curl header: {}",
+            parsed.detail
+        );
+        assert_eq!(
+            parsed.detail,
+            "Downloading minimax_h3_fl2va_pruned_int8_convrot.safetensors — 42% (8.2 GB / 19.5 GB @ 42.4 MB/s, ETA 0:04:43)"
+        );
+    }
+
+    #[test]
+    fn startup_log_right_after_curl_header_before_first_payload_tick_shows_clean_message() {
+        let sample = concat!(
+            " [DL]  vae/minimax_h3_video_vae_fp16.safetensors\n",
+            "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n",
+            "                                 Dload  Upload   Total   Spent    Left  Speed\n"
+        );
+
+        let parsed = parse_startup_log(sample).expect("parsed startup progress");
+        assert_eq!(
+            parsed.detail,
+            "Downloading minimax_h3_video_vae_fp16.safetensors…"
+        );
+        assert_eq!(parsed.sub_percent, Some(0));
+    }
+
+    #[test]
+    fn startup_log_handles_redirect_and_comfy_python_boot() {
+        let redirect_only = concat!(
+            " [DL]  vae/minimax_h3_audio_vae_fp32.safetensors\n",
+            "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n",
+            "                                 Dload  Upload   Total   Spent    Left  Speed\n",
+            "\r100  1144  100  1144    0     0   7694      0 --:--:-- --:--:-- --:--:--  7729\n"
+        );
+        let p1 = parse_startup_log(redirect_only).expect("redirect state");
+        assert_eq!(
+            p1.detail,
+            "Connecting to download minimax_h3_audio_vae_fp32.safetensors…"
+        );
+
+        let booting = concat!(
+            " [OK]  vae/minimax_h3_video_vae_fp16.safetensors\n",
+            "Total VRAM 65536 MB, total RAM 62415 MB\n",
+            "Import times for custom nodes:\n"
+        );
+        let p2 = parse_startup_log(booting).expect("booting state");
+        assert_eq!(p2.detail, "Loading ComfyUI ROCm custom nodes…");
+        assert_eq!(p2.sub_percent, Some(90));
     }
 }

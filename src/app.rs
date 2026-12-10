@@ -15,7 +15,7 @@ use topcoat::{
 
 use crate::{
     config::BackendMode,
-    db::{ChatMessage, MediaAsset, ThreadSummary},
+    db::{ChatMessage, GalleryFilter, GalleryItem, MediaAsset, ThreadSummary},
     icons,
     orchestrator::{GpuStatusSnapshot, JobSnapshot, MediaOrchestrator},
 };
@@ -39,6 +39,21 @@ pub fn router_builder() -> topcoat::router::RouterBuilder {
 #[query_params(error = bad_request)]
 pub struct StudioQuery {
     pub thread: Option<String>,
+    pub view: Option<String>,
+    pub filter: Option<String>,
+    pub q: Option<String>,
+}
+
+fn friendly_workflow_badge(wf: Option<&str>) -> &'static str {
+    match wf {
+        Some("moss_t2i" | "moss_control") => "Fast Draft",
+        Some("minimax_image_edit") => "Image Edit",
+        Some("minimax_image_t2i") => "HD Image",
+        Some("minimax_video_t2va" | "minimax_video_fl2va" | "minimax_video_ref2va") => {
+            "Video + Audio"
+        }
+        _ => "Generated",
+    }
 }
 
 #[page]
@@ -54,8 +69,21 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
         _ => orch.db.ensure_default_thread().tc()?,
     };
 
+    let is_gallery = q.view.as_deref() == Some("gallery");
+    let gallery_filter = GalleryFilter::parse(q.filter.as_deref().unwrap_or("all"));
+    let search_q = q.q.clone().unwrap_or_default();
+
     let threads = orch.db.list_threads().tc()?;
-    let messages = orch.db.list_messages(&active_thread.id).tc()?;
+    let messages = if is_gallery {
+        Vec::new()
+    } else {
+        orch.db.list_messages(&active_thread.id).tc()?
+    };
+    let gallery_items = if is_gallery {
+        orch.db.list_gallery_items(gallery_filter, &search_q).tc()?
+    } else {
+        Vec::new()
+    };
 
     Ok(view! {
         <!DOCTYPE html>
@@ -98,36 +126,115 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
                     </div>
                 </div>
 
+                // Simple Region Highlight Modal (opened via "Mark area" on reference chip)
+                <div
+                    id="highlight-modal"
+                    class="hidden fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/85 p-4 backdrop-blur-sm"
+                >
+                    <div
+                        class="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-3xl border border-white/12 bg-zinc-900 p-5 shadow-2xl space-y-3"
+                    >
+                        <div class="flex items-center justify-between">
+                            <div>
+                                <div class="text-sm font-semibold text-zinc-100">
+                                    "Highlight Area to Change"
+                                </div>
+                                <div class="text-xs text-zinc-400">
+                                    "Paint roughly over the spot or object you want edited."
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                data-action="close-highlight"
+                                class="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition"
+                            >
+                                icon(data: icons::X_CLOSE, size: 16)
+                            </button>
+                        </div>
+
+                        <div
+                            class="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-black/70 p-2"
+                        >
+                            <canvas
+                                id="highlight-canvas"
+                                class="max-h-[60vh] max-w-full cursor-crosshair touch-none rounded-lg"
+                            ></canvas>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-2 pt-1">
+                            <button
+                                type="button"
+                                data-action="clear-highlight"
+                                class="rounded-xl border border-white/10 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-700 transition"
+                            >
+                                "Clear"
+                            </button>
+                            <div class="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    data-action="close-highlight"
+                                    class="rounded-xl px-3 py-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200 transition"
+                                >
+                                    "Cancel"
+                                </button>
+                                <button
+                                    type="button"
+                                    data-action="apply-highlight"
+                                    class="rounded-xl bg-gradient-to-r from-amber-300 to-orange-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 shadow-sm hover:brightness-105 transition"
+                                >
+                                    "Done"
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="flex h-full w-full">
-                    sidebar(threads: threads, active_id: active_thread.id.clone())
+                    sidebar(
+                        threads: threads,
+                        active_id: active_thread.id.clone(),
+                        is_gallery: is_gallery
+                    )
 
                     <main
                         class="relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-gradient-to-b from-[#0d0f17] via-[#090a0f] to-[#090a0f]"
                     >
-                        header_bar(active_thread: active_thread.clone())
+                        header_bar(
+                            active_thread: active_thread.clone(),
+                            is_gallery: is_gallery
+                        )
 
-                        <div
-                            id="chat-scroll"
-                            class="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8"
-                        >
-                            <div class="mx-auto flex max-w-4xl flex-col gap-6">
-                                if messages.is_empty() {
-                                    empty_hero()
-                                } else {
-                                    #[key(msg.id.clone())]
-                                    for msg in messages {
-                                        if msg.role == "user" {
-                                            user_turn_bubble(msg: msg)
-                                        } else {
-                                            assistant_turn_bubble(msg: msg)
+                        if is_gallery {
+                            gallery_panel(
+                                items: gallery_items,
+                                active_thread_id: active_thread.id,
+                                filter: gallery_filter,
+                                search_q: search_q
+                            )
+                        } else {
+                            <div
+                                id="chat-scroll"
+                                class="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8"
+                            >
+                                <div class="mx-auto flex max-w-4xl flex-col gap-6">
+                                    if messages.is_empty() {
+                                        empty_hero()
+                                    } else {
+                                        #[key(msg.id.clone())]
+                                        for msg in messages {
+                                            if msg.role == "user" {
+                                                user_turn_bubble(msg: msg)
+                                            } else {
+                                                assistant_turn_bubble(msg: msg)
+                                            }
                                         }
                                     }
-                                }
-                                <div id="chat-bottom" class="h-2"></div>
+                                    <div id="chat-bottom" class="h-2"></div>
+                                </div>
                             </div>
-                        </div>
 
-                        composer_bar(thread_id: active_thread.id)
+                            composer_bar(thread_id: active_thread.id)
+                        }
                     </main>
                 </div>
             </body>
@@ -136,7 +243,15 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
 }
 
 #[component]
-async fn sidebar(cx: &Cx, threads: Vec<ThreadSummary>, active_id: String) -> Result<impl View> {
+async fn sidebar(
+    cx: &Cx,
+    threads: Vec<ThreadSummary>,
+    active_id: String,
+    is_gallery: bool,
+) -> Result<impl View> {
+    let studio_href = format!("/?thread={active_id}");
+    let gallery_href = format!("/?view=gallery&thread={active_id}");
+
     Ok(view! {
         <aside
             class="hidden w-72 shrink-0 flex-col border-r border-white/[0.07] bg-[#07080c] md:flex"
@@ -154,9 +269,7 @@ async fn sidebar(cx: &Cx, threads: Vec<ThreadSummary>, active_id: String) -> Res
                         <div class="text-sm font-semibold tracking-tight text-white">
                             "Frank Media"
                         </div>
-                        <div class="text-[11px] text-zinc-400">
-                            "Strix Halo • Nano Studio"
-                        </div>
+                        <div class="text-[11px] text-zinc-400">"Creative Studio"</div>
                     </div>
                 </div>
                 <form method="post" action="/api/threads">
@@ -169,6 +282,33 @@ async fn sidebar(cx: &Cx, threads: Vec<ThreadSummary>, active_id: String) -> Res
                         icon(data: icons::PLUS, size: 16)
                     </button>
                 </form>
+            </div>
+
+            <div class="px-3 pt-3">
+                <div
+                    class="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.07] bg-zinc-900/70 p-1 text-xs"
+                >
+                    <a
+                        href=(studio_href)
+                        class=(class!(
+                            "flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition",
+                            "bg-amber-400/15 text-amber-200" if !is_gallery else "text-zinc-400 hover:text-zinc-200",
+                        ))
+                    >
+                        icon(data: icons::SPARKLES, size: 13)
+                        "Studio"
+                    </a>
+                    <a
+                        href=(gallery_href)
+                        class=(class!(
+                            "flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition",
+                            "bg-amber-400/15 text-amber-200" if is_gallery else "text-zinc-400 hover:text-zinc-200",
+                        ))
+                    >
+                        icon(data: icons::GRID, size: 13)
+                        "Gallery"
+                    </a>
+                </div>
             </div>
 
             <div class="flex-1 overflow-y-auto px-3 py-3">
@@ -240,10 +380,20 @@ async fn sidebar(cx: &Cx, threads: Vec<ThreadSummary>, active_id: String) -> Res
 }
 
 #[component]
-async fn header_bar(cx: &Cx, active_thread: ThreadSummary) -> Result<impl View> {
+async fn header_bar(cx: &Cx, active_thread: ThreadSummary, is_gallery: bool) -> Result<impl View> {
     let is_ws = runtime::connected(cx);
     let orch = context::<Arc<MediaOrchestrator>>(cx).clone();
     let tid = active_thread.id.clone();
+    let title = if is_gallery {
+        "Media Gallery".to_string()
+    } else {
+        active_thread.title.clone()
+    };
+    let toggle_href = if is_gallery {
+        format!("/?thread={tid}")
+    } else {
+        format!("/?view=gallery&thread={tid}")
+    };
 
     Ok(view! {
         <header
@@ -251,8 +401,18 @@ async fn header_bar(cx: &Cx, active_thread: ThreadSummary) -> Result<impl View> 
         >
             <div class="flex items-center gap-3 min-w-0">
                 <h1 class="truncate text-sm font-semibold text-zinc-100 sm:text-base">
-                    (active_thread.title.as_str())
+                    (title)
                 </h1>
+                <a
+                    href=(toggle_href)
+                    class="md:hidden rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300"
+                >
+                    if is_gallery {
+                        "Studio"
+                    } else {
+                        "Gallery"
+                    }
+                </a>
             </div>
 
             <div class="flex items-center gap-2.5">
@@ -278,62 +438,96 @@ async fn header_bar(cx: &Cx, active_thread: ThreadSummary) -> Result<impl View> 
 async fn gpu_status_pill(cx: &Cx, snap: GpuStatusSnapshot, thread_id: String) -> Result<impl View> {
     let is_busy = snap.busy_job_id.is_some();
     let has_warm_stack = snap.active_stack.is_some();
+    let queued_count = snap.queued_jobs.len();
 
     let vram_label = if snap.vram.available {
-        format!(
-            "{:.1} / {:.0} GB UMA",
-            snap.vram.used_gb(),
-            snap.vram.total_gb()
-        )
+        format!("{:.0}/{:.0} GB", snap.vram.used_gb(), snap.vram.total_gb())
     } else if snap.backend_mode == BackendMode::Mock {
-        "Mock Backend".to_string()
+        "Mock".to_string()
     } else {
-        "ROCm gfx1151".to_string()
+        "ROCm".to_string()
     };
 
-    let ttl_label = snap.idle_remaining_secs.map(|rem| {
-        let mins = rem / 60;
-        let secs = rem % 60;
-        format!("auto-free {mins}m{secs:02}s")
-    });
-
     Ok(view! {
-        <div
-            class="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900/90 px-3 py-1.5 text-xs shadow-sm"
-        >
-            <span
-                class=(class!(
-                    "h-2 w-2 rounded-full",
-                    "bg-emerald-400 animate-pulse" if is_busy else if has_warm_stack {
-                        "bg-amber-400"
-                    } else {
-                        "bg-zinc-500"
-                    },
-                ))
-            ></span>
-            <span class="text-zinc-300 font-medium">(snap.status_text.as_str())</span>
-            <span class="hidden sm:inline text-zinc-600">"•"</span>
-            <span class="hidden sm:inline font-mono text-[11px] text-zinc-400">
-                (vram_label)
-            </span>
-            if let Some(ttl) = ttl_label {
-                <span class="hidden lg:inline text-[11px] text-amber-300/80">
-                    "("
-                    (ttl)
-                    ")"
-                </span>
-            }
-            if has_warm_stack && !is_busy {
-                <form method="post" action="/api/free-gpu" class="inline">
-                    <input type="hidden" name="thread_id" value=(thread_id.as_str())>
-                    <button
-                        type="submit"
-                        class="ml-1 rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-400/20 transition"
+        <div class="flex items-center gap-2">
+            if queued_count > 0 {
+                <details class="relative">
+                    <summary
+                        class="cursor-pointer list-none rounded-full border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-400/20 transition"
                     >
-                        "Free GPU"
-                    </button>
-                </form>
+                        (queued_count)
+                        " in queue"
+                    </summary>
+                    <div
+                        class="absolute right-0 top-9 z-40 w-80 rounded-2xl border border-white/12 bg-zinc-900/95 p-3 shadow-2xl backdrop-blur-md space-y-2"
+                    >
+                        <div class="text-[11px] font-medium text-zinc-400">
+                            "Up Next"
+                        </div>
+                        #[key(item.job_id.clone())]
+                        for item in snap.queued_jobs {
+                            <div
+                                class="flex items-center justify-between gap-2 rounded-xl bg-zinc-950/70 px-2.5 py-2 text-xs"
+                            >
+                                <div class="min-w-0 flex-1">
+                                    <div class="truncate text-zinc-200">
+                                        (item.prompt_preview.as_str())
+                                    </div>
+                                    <div class="text-[10px] text-zinc-500">
+                                        (item.kind_label.as_str())
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    data-action="cancel-job"
+                                    data-job-id=(item.job_id.as_str())
+                                    title="Remove from queue"
+                                    class="rounded-lg px-2 py-1 text-[11px] text-zinc-400 hover:bg-red-500/15 hover:text-red-300 transition"
+                                >
+                                    "Cancel"
+                                </button>
+                            </div>
+                        }
+                    </div>
+                </details>
             }
+
+            <div
+                class="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900/90 px-3 py-1.5 text-xs shadow-sm"
+            >
+                <span
+                    class=(class!(
+                        "h-2 w-2 rounded-full",
+                        "bg-emerald-400 animate-pulse" if is_busy else if has_warm_stack {
+                            "bg-amber-400"
+                        } else {
+                            "bg-zinc-500"
+                        },
+                    ))
+                ></span>
+                <span class="text-zinc-300 font-medium">
+                    (snap.status_text.as_str())
+                </span>
+                <span class="hidden sm:inline text-zinc-600">"•"</span>
+                <span class="hidden sm:inline font-mono text-[11px] text-zinc-400">
+                    (vram_label)
+                </span>
+                if has_warm_stack && !is_busy && queued_count == 0 {
+                    <form method="post" action="/api/free-gpu" class="inline">
+                        <input
+                            type="hidden"
+                            name="thread_id"
+                            value=(thread_id.as_str())
+                        >
+                        <button
+                            type="submit"
+                            class="ml-1 rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-400/20 transition"
+                        >
+                            "Free GPU"
+                        </button>
+                    </form>
+                }
+            </div>
         </div>
     })
 }
@@ -466,20 +660,28 @@ async fn user_turn_bubble(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                         "(Animate reference frame)"
                     </p>
                 }
-                <div
-                    class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400"
-                >
-                    <span class="rounded-md bg-zinc-900/80 px-1.5 py-0.5">
-                        "mode: "
-                        (msg.mode_requested.as_str())
-                    </span>
-                    if msg.aspect_requested != "auto" {
-                        <span class="rounded-md bg-zinc-900/80 px-1.5 py-0.5">
-                            "aspect: "
-                            (msg.aspect_requested.as_str())
-                        </span>
-                    }
-                </div>
+                if msg.mode_requested != "auto" || msg.aspect_requested != "auto" {
+                    <div
+                        class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400"
+                    >
+                        if msg.mode_requested != "auto" {
+                            <span class="rounded-md bg-zinc-900/80 px-1.5 py-0.5">
+                                (match msg.mode_requested.as_str() {
+                                    "fast_image" => "Fast Draft",
+                                    "best_image" => "Image",
+                                    "video" => "Video",
+                                    "depth_control" => "Depth Guide",
+                                    other => other,
+                                })
+                            </span>
+                        }
+                        if msg.aspect_requested != "auto" {
+                            <span class="rounded-md bg-zinc-900/80 px-1.5 py-0.5">
+                                (msg.aspect_requested.as_str())
+                            </span>
+                        }
+                    </div>
+                }
             </div>
         </div>
     })
@@ -578,7 +780,7 @@ async fn running_progress_card(
     let badge = snap
         .workflow_label
         .clone()
-        .unwrap_or_else(|| "AI Director Routing…".to_string());
+        .unwrap_or_else(|| "Preparing…".to_string());
     let pct_style = format!("width: {}%", snap.percent.clamp(3, 100));
 
     Ok(view! {
@@ -586,16 +788,26 @@ async fn running_progress_card(
             <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                     <span
-                        class="inline-block h-2.5 w-2.5 rounded-full bg-amber-400 animate-ping"
+                        class="inline-block h-2 w-2 rounded-full bg-amber-400 animate-pulse"
                     ></span>
                     <span class="text-xs font-semibold text-amber-200">
                         (badge.as_str())
                     </span>
                 </div>
-                <span class="font-mono text-xs text-zinc-400">
-                    (snap.percent)
-                    "%"
-                </span>
+                <div class="flex items-center gap-2.5">
+                    <span class="font-mono text-xs text-zinc-400">
+                        (snap.percent)
+                        "%"
+                    </span>
+                    <button
+                        type="button"
+                        data-action="cancel-job"
+                        data-job-id=(snap.job_id.as_str())
+                        class="rounded-lg border border-white/10 bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-red-400/40 hover:bg-red-500/15 hover:text-red-200 transition"
+                    >
+                        "Cancel"
+                    </button>
+                </div>
             </div>
 
             <div class="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
@@ -605,13 +817,30 @@ async fn running_progress_card(
                 ></div>
             </div>
 
+            if let Some(ref preview_url) = snap.preview_data_url {
+                <div
+                    class="relative overflow-hidden rounded-xl border border-white/10 bg-black/50"
+                >
+                    <img
+                        src=(preview_url.as_str())
+                        alt="Live preview"
+                        class="max-h-52 w-full object-contain transition-opacity duration-200"
+                    />
+                    <span
+                        class="absolute bottom-2 left-2 rounded-md bg-zinc-950/80 px-2 py-0.5 text-[10px] font-medium text-zinc-300 backdrop-blur-sm"
+                    >
+                        "Live preview"
+                    </span>
+                </div>
+            }
+
             <div
                 class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300"
             >
                 <span>(snap.detail.as_str())</span>
                 if snap.step > 0 {
                     <span class="font-mono text-zinc-400">
-                        "step "
+                        "Step "
                         (snap.step)
                         "/"
                         (snap.total_steps)
@@ -619,13 +848,7 @@ async fn running_progress_card(
                 }
             </div>
 
-            if let Some(ref notes) = snap.director_notes {
-                <div
-                    class="rounded-xl bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-400"
-                >
-                    (notes.as_str())
-                </div>
-            } else if !prompt_fallback.is_empty() {
+            if !prompt_fallback.is_empty() {
                 <div class="truncate text-[11px] text-zinc-500">
                     (prompt_fallback.as_str())
                 </div>
@@ -642,7 +865,12 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
         .unwrap_or_default();
 
     Ok(view! {
-        if msg.status == "failed" {
+        if msg.status == "canceled" {
+            <div class="flex items-center gap-2 text-xs text-zinc-400">
+                <span class="inline-block h-2 w-2 rounded-full bg-zinc-600"></span>
+                <span>"Generation canceled"</span>
+            </div>
+        } else if msg.status == "failed" {
             <div
                 class="rounded-xl border border-red-500/30 bg-red-950/30 p-3.5 text-sm text-red-200"
             >
@@ -652,13 +880,18 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                 </p>
             </div>
         } else if let Some(ref asset) = msg.output_asset {
+            let badge_label = friendly_workflow_badge(msg.workflow_used.as_deref());
+            let is_fast_draft = msg.stack_used.as_deref() == Some("moss-image")
+                && !asset.is_video();
+            let star_str = if asset.starred { "true" } else { "false" };
+
             <div class="space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div class="flex items-center gap-2">
                         <span
                             class="rounded-lg border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 font-medium text-amber-200"
                         >
-                            (msg.workflow_used.as_deref().unwrap_or("generated"))
+                            (badge_label)
                         </span>
                         if asset.width > 0 && asset.height > 0 {
                             <span class="font-mono text-[11px] text-zinc-400">
@@ -669,22 +902,63 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                         }
                         if let Some(dur) = asset.duration_secs {
                             <span class="font-mono text-[11px] text-emerald-300">
-                                (format!("{dur:.1}s • 24fps + audio"))
+                                (format!("{dur:.1}s • audio"))
                             </span>
                         }
                     </div>
-                    if !elapsed_str.is_empty() {
-                        <span class="font-mono text-[11px] text-zinc-500">
-                            (elapsed_str)
-                        </span>
-                    }
+                    <div class="flex items-center gap-2">
+                        if !elapsed_str.is_empty() {
+                            <span class="font-mono text-[11px] text-zinc-500">
+                                (elapsed_str)
+                            </span>
+                        }
+                        <button
+                            type="button"
+                            data-action="toggle-star"
+                            data-asset-id=(asset.id.as_str())
+                            data-starred=(star_str)
+                            title="Save to favorites"
+                            class="rounded-lg p-1 text-zinc-500 hover:text-amber-300 data-[starred=true]:text-amber-400 transition"
+                        >
+                            if asset.starred {
+                                icon(data: icons::STAR_FILLED, size: 15)
+                            } else {
+                                icon(data: icons::STAR, size: 15)
+                            }
+                        </button>
+                    </div>
                 </div>
 
                 media_display(asset: asset.clone())
 
-                // 1-Click Nano-Banana Action Bar
+                // 1-Click Action Bar (short, workflow-focused labels)
                 <div class="flex flex-wrap items-center gap-2 pt-1">
-                    if !asset.is_video() {
+                    if asset.is_video() {
+                        <button
+                            type="button"
+                            data-action="extend-video"
+                            data-video-url=(asset.public_url())
+                            data-asset-name=(asset.original_name.as_str())
+                            class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/20 transition"
+                        >
+                            icon(data: icons::FILM, size: 14)
+                            "Extend +5s"
+                        </button>
+                    } else {
+                        if is_fast_draft {
+                            <button
+                                type="button"
+                                data-action="upgrade-hd"
+                                data-asset-id=(asset.id.as_str())
+                                data-asset-url=(asset.public_url())
+                                data-asset-name=(asset.original_name.as_str())
+                                data-prompt=(msg.prompt.as_str())
+                                class="inline-flex items-center gap-1.5 rounded-xl bg-amber-400/20 border border-amber-400/40 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-400/30 transition"
+                            >
+                                icon(data: icons::SPARKLES, size: 14)
+                                "Upgrade to HD"
+                            </button>
+                        }
                         <button
                             type="button"
                             data-action="iterate"
@@ -694,7 +968,7 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                             class="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/20 transition"
                         >
                             icon(data: icons::WAND, size: 14)
-                            "Edit / Iterate"
+                            "Edit"
                         </button>
                         <button
                             type="button"
@@ -705,7 +979,7 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                             class="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-800/80 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition"
                         >
                             icon(data: icons::IMAGE_PLUS, size: 14)
-                            "+ Add as Ref"
+                            "+ Reference"
                         </button>
                         <button
                             type="button"
@@ -716,7 +990,7 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                             class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/20 transition"
                         >
                             icon(data: icons::FILM, size: 14)
-                            "Animate Clip"
+                            "Animate"
                         </button>
                     }
                     <a
@@ -735,7 +1009,7 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                     <summary
                         class="cursor-pointer select-none font-medium text-zinc-400 hover:text-zinc-200"
                     >
-                        "AI Director & Pipeline Details"
+                        "Details"
                     </summary>
                     <div class="mt-2 space-y-1.5 text-[11px] leading-relaxed">
                         if let Some(ref notes) = msg.director_notes {
@@ -833,6 +1107,18 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                     <input type="hidden" id="aspect-input" name="aspect" value="auto">
                     <input type="hidden" id="duration-input" name="duration" value="5">
                     <input type="hidden" id="ref-ids-input" name="ref_ids" value="">
+                    <input
+                        type="hidden"
+                        id="highlight-guide-input"
+                        name="highlight_guide_id"
+                        value=""
+                    >
+                    <input
+                        type="hidden"
+                        id="video-pair-input"
+                        name="video_pair"
+                        value="start_end"
+                    >
 
                     // Uploaded / Selected Reference Tray (1..16 images)
                     <div id="ref-tray" class="hidden flex flex-wrap gap-2 pb-1"></div>
@@ -875,6 +1161,27 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         >
 
                         <button
+                            id="undo-polish-btn"
+                            type="button"
+                            data-action="undo-polish"
+                            title="Revert to your original prompt"
+                            class="hidden h-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-800/80 px-2.5 text-xs font-medium text-zinc-300 hover:text-white transition"
+                        >
+                            "Undo"
+                        </button>
+
+                        <button
+                            id="polish-btn"
+                            type="button"
+                            data-action="polish-prompt"
+                            title="Expand short prompt with lighting, motion & sound details"
+                            class="flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-800/80 px-3 text-xs font-medium text-zinc-300 hover:border-amber-400/40 hover:text-amber-200 transition"
+                        >
+                            icon(data: icons::SPARKLES, size: 14)
+                            <span class="hidden sm:inline">"Polish"</span>
+                        </button>
+
+                        <button
                             id="submit-btn"
                             type="submit"
                             title="Generate (Enter)"
@@ -890,27 +1197,14 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         class="flex flex-wrap items-center justify-between gap-2 text-xs"
                     >
                         <div class="flex flex-wrap items-center gap-1">
-                            mode_pill(val: "auto", label: "✨ Auto", active: true)
-                            mode_pill(
-                                val: "best_image",
-                                label: "🎯 Best Image (H3)",
-                                active: false
-                            )
+                            mode_pill(val: "auto", label: "Auto", active: true)
+                            mode_pill(val: "best_image", label: "Image", active: false)
                             mode_pill(
                                 val: "fast_image",
-                                label: "⚡ Fast Turbo (MOSS)",
+                                label: "Fast Draft",
                                 active: false
                             )
-                            mode_pill(
-                                val: "depth_control",
-                                label: "🧭 Depth Control",
-                                active: false
-                            )
-                            mode_pill(
-                                val: "video",
-                                label: "🎬 Video + Audio",
-                                active: false
-                            )
+                            mode_pill(val: "video", label: "Video", active: false)
                             <span
                                 id="ref-count-badge"
                                 class="hidden ml-1 rounded-full bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300"
@@ -986,5 +1280,170 @@ async fn duration_pill(cx: &Cx, val: &str, label: &str, active: bool) -> Result<
         >
             (label)
         </button>
+    })
+}
+
+#[component]
+async fn gallery_panel(
+    cx: &Cx,
+    items: Vec<GalleryItem>,
+    active_thread_id: String,
+    filter: GalleryFilter,
+    search_q: String,
+) -> Result<impl View> {
+    let filters = [
+        (GalleryFilter::All, "All"),
+        (GalleryFilter::Starred, "Favorites"),
+        (GalleryFilter::Images, "Images"),
+        (GalleryFilter::Videos, "Videos"),
+    ];
+
+    Ok(view! {
+        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8">
+            <div class="mx-auto max-w-5xl space-y-5">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div
+                        class="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-zinc-900/70 p-1 text-xs"
+                    >
+                        for (f, label) in filters {
+                            let active = f == filter;
+                            let href = format!(
+                                "/?view=gallery&thread={}&filter={}",
+                                active_thread_id,
+                                f.as_str(),
+                            );
+                            <a
+                                href=(href)
+                                class=(class!(
+                                    "rounded-lg px-3 py-1.5 font-medium transition",
+                                    "bg-amber-400/15 text-amber-200" if active else "text-zinc-400 hover:text-zinc-200",
+                                ))
+                            >
+                                (label)
+                            </a>
+                        }
+                    </div>
+
+                    <form method="get" action="/" class="flex items-center gap-2">
+                        <input type="hidden" name="view" value="gallery">
+                        <input
+                            type="hidden"
+                            name="thread"
+                            value=(active_thread_id.as_str())
+                        >
+                        <input type="hidden" name="filter" value=(filter.as_str())>
+                        <input
+                            type="search"
+                            name="q"
+                            value=(search_q.as_str())
+                            placeholder="Filter by prompt…"
+                            class="w-48 sm:w-64 rounded-xl border border-white/10 bg-zinc-900/80 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:border-amber-400/40 focus:outline-none"
+                        >
+                    </form>
+                </div>
+
+                if items.is_empty() {
+                    <div
+                        class="rounded-2xl border border-white/[0.06] bg-zinc-900/40 py-16 text-center text-sm text-zinc-400"
+                    >
+                        "No creations match this view yet."
+                    </div>
+                } else {
+                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                        #[key(item.asset.id.clone())]
+                        for item in items {
+                            let open_href = format!("/?thread={}", item.thread_id);
+                            let badge = friendly_workflow_badge(
+                                item.workflow_used.as_deref(),
+                            );
+                            let star_str = if item.asset.starred {
+                                "true"
+                            } else {
+                                "false"
+                            };
+                            <div
+                                class="group flex flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-zinc-900/65 shadow-md"
+                            >
+                                <div
+                                    class="relative aspect-video w-full overflow-hidden bg-black"
+                                >
+                                    if item.asset.is_video() {
+                                        <video
+                                            src=(item.asset.public_url())
+                                            controls=(true)
+                                            playsinline=(true)
+                                            preload="metadata"
+                                            class="h-full w-full object-contain"
+                                        ></video>
+                                    } else {
+                                        <a
+                                            href=(item.asset.public_url())
+                                            target="_blank"
+                                            rel="noopener"
+                                            class="block h-full w-full"
+                                        >
+                                            <img
+                                                src=(item.asset.public_url())
+                                                alt=(item.asset.original_name.as_str())
+                                                loading="lazy"
+                                                class="h-full w-full object-cover group-hover:scale-[1.02] transition"
+                                            />
+                                        </a>
+                                    }
+                                    <span
+                                        class="absolute left-2 top-2 rounded-md bg-zinc-950/80 px-2 py-0.5 text-[10px] font-medium text-amber-200 backdrop-blur-sm"
+                                    >
+                                        (badge)
+                                    </span>
+                                    <button
+                                        type="button"
+                                        data-action="toggle-star"
+                                        data-asset-id=(item.asset.id.as_str())
+                                        data-starred=(star_str)
+                                        title="Favorite"
+                                        class="absolute right-2 top-2 rounded-lg bg-zinc-950/80 p-1.5 text-zinc-400 hover:text-amber-300 data-[starred=true]:text-amber-400 backdrop-blur-sm transition"
+                                    >
+                                        if item.asset.starred {
+                                            icon(data: icons::STAR_FILLED, size: 14)
+                                        } else {
+                                            icon(data: icons::STAR, size: 14)
+                                        }
+                                    </button>
+                                </div>
+
+                                <div
+                                    class="flex flex-1 flex-col justify-between gap-2.5 p-3"
+                                >
+                                    <p
+                                        class="line-clamp-2 text-xs text-zinc-300 leading-relaxed"
+                                    >
+                                        if item.prompt.trim().is_empty() {
+                                            "Animated frame"
+                                        } else {
+                                            (item.prompt.as_str())
+                                        }
+                                    </p>
+                                    <div class="flex items-center justify-between text-[11px]">
+                                        <a
+                                            href=(open_href)
+                                            class="font-medium text-amber-300 hover:text-amber-200 hover:underline"
+                                        >
+                                            "Open session →"
+                                        </a>
+                                        <a
+                                            href=(item.asset.public_url())
+                                            download=(item.asset.original_name.as_str())
+                                            class="text-zinc-400 hover:text-zinc-200"
+                                        >
+                                            "Download"
+                                        </a>
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
     })
 }

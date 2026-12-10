@@ -1,6 +1,8 @@
 (() => {
   const MAX_REFS = 16;
   const refs = [];
+  let videoPairMode = "start_end"; // "start_end" | "characters"
+  let prePolishPrompt = null;
 
   function qs(sel, root = document) {
     return root.querySelector(sel);
@@ -14,6 +16,10 @@
     const input = qs("#ref-ids-input");
     if (input) {
       input.value = refs.map((r) => r.id).join(",");
+    }
+    const guideInput = qs("#highlight-guide-input");
+    if (guideInput) {
+      guideInput.value = refs[0]?.highlightGuideId || "";
     }
     const countBadge = qs("#ref-count-badge");
     if (countBadge) {
@@ -35,24 +41,68 @@
       tray.classList.add("hidden");
       return;
     }
+    const mode = qs("#mode-input")?.value || "auto";
+    const isVideoPair = mode === "video" && refs.length === 2;
+    const pairInput = qs("#video-pair-input");
+    if (pairInput) {
+      pairInput.value = isVideoPair ? videoPairMode : "auto";
+    }
+
     tray.classList.remove("hidden");
-    tray.innerHTML = refs
-      .map(
-        (r, idx) => `
+    const chipsHtml = refs
+      .map((r, idx) => {
+        const chipTitle =
+          isVideoPair && videoPairMode === "start_end"
+            ? idx === 0
+              ? "Start Frame"
+              : "End Frame"
+            : `&lt;Picture ${idx + 1}&gt;`;
+        const canMark = idx === 0 && mode !== "video";
+        const hasMark = Boolean(r.highlightGuideId);
+        const thumbUrl = r.markedPreviewUrl || r.url;
+        const markBtnHtml = canMark
+          ? hasMark
+            ? `<button type="button" data-action="clear-ref-mark" class="mt-0.5 text-[10px] font-medium text-rose-300 hover:underline">Area marked ×</button>`
+            : `<button type="button" data-action="open-highlight" class="mt-0.5 text-[10px] font-medium text-amber-300/80 hover:text-amber-200 hover:underline">Mark area</button>`
+          : "";
+        return `
       <div class="group relative flex items-center gap-2 rounded-xl border border-amber-400/30 bg-zinc-900/90 p-1.5 pr-2.5 shadow-sm">
-        <img src="${r.url}" alt="Reference ${idx + 1}" class="h-11 w-11 rounded-lg object-cover border border-white/10" />
-        <button type="button" data-insert-tag="<Picture ${idx + 1}>" title="Click to insert <Picture ${idx + 1}> into prompt"
-          class="text-left text-xs leading-tight hover:text-amber-300 transition">
-          <div class="font-semibold text-amber-300">&lt;Picture ${idx + 1}&gt;</div>
-          <div class="max-w-[92px] truncate text-[11px] text-zinc-400">${escapeHtml(r.name || "reference")}</div>
-        </button>
+        <img src="${thumbUrl}" alt="Reference ${idx + 1}" class="h-11 w-11 rounded-lg object-cover border border-white/10" />
+        <div class="flex flex-col items-start">
+          <button type="button" data-insert-tag="<Picture ${idx + 1}>" title="Click to insert <Picture ${idx + 1}> into prompt"
+            class="text-left text-xs leading-tight hover:text-amber-300 transition">
+            <div class="font-semibold text-amber-300">${chipTitle}</div>
+            <div class="max-w-[92px] truncate text-[11px] text-zinc-400">${escapeHtml(r.name || "reference")}</div>
+          </button>
+          ${markBtnHtml}
+        </div>
         <button type="button" data-remove-idx="${idx}" aria-label="Remove reference ${idx + 1}"
           class="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800 text-zinc-400 hover:bg-red-500/20 hover:text-red-300 transition">
           ×
         </button>
-      </div>`
-      )
-      .join("");
+      </div>`;
+      })
+      .join(
+        isVideoPair && videoPairMode === "start_end"
+          ? `<button type="button" data-action="swap-pair" title="Swap Start & End frames"
+               class="self-center rounded-lg border border-white/10 bg-zinc-800/80 px-2 py-1 text-xs text-zinc-300 hover:text-amber-200 transition">⇄</button>`
+          : ""
+      );
+
+    const pairToggleHtml = isVideoPair
+      ? `<div class="self-center ml-1 inline-flex items-center rounded-xl border border-white/10 bg-zinc-900/80 p-0.5 text-[11px]">
+           <button type="button" data-video-pair="start_end"
+             class="rounded-lg px-2 py-1 transition ${videoPairMode === "start_end" ? "bg-emerald-400/20 text-emerald-200 font-medium" : "text-zinc-400 hover:text-zinc-200"}">
+             Start → End
+           </button>
+           <button type="button" data-video-pair="characters"
+             class="rounded-lg px-2 py-1 transition ${videoPairMode === "characters" ? "bg-emerald-400/20 text-emerald-200 font-medium" : "text-zinc-400 hover:text-zinc-200"}">
+             Characters
+           </button>
+         </div>`
+      : "";
+
+    tray.innerHTML = chipsHtml + pairToggleHtml;
   }
 
   function escapeHtml(s) {
@@ -144,13 +194,76 @@
       btn.setAttribute("data-active", active ? "true" : "false");
     }
     const durWrap = qs("#duration-pill-group");
-    if (durWrap) {
-      if (mode === "video") {
-        durWrap.classList.remove("hidden");
-      } else {
-        durWrap.classList.add("hidden");
+      if (durWrap) {
+        if (mode === "video") {
+          durWrap.classList.remove("hidden");
+        } else {
+          durWrap.classList.add("hidden");
+        }
       }
+      renderRefTray();
     }
+
+  async function extractVideoLastFrameBlob(videoUrl) {
+    return new Promise((resolve, reject) => {
+      const vid = document.createElement("video");
+      vid.crossOrigin = "anonymous";
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = "auto";
+
+      const cleanup = () => {
+        vid.removeAttribute("src");
+        vid.load();
+      };
+
+      vid.addEventListener(
+        "error",
+        () => {
+          cleanup();
+          reject(new Error("Could not load video frame"));
+        },
+        { once: true }
+      );
+
+      vid.addEventListener(
+        "loadedmetadata",
+        () => {
+          const targetTime = Math.max(0, (vid.duration || 0) - 0.08);
+          vid.currentTime = targetTime;
+        },
+        { once: true }
+      );
+
+      vid.addEventListener(
+        "seeked",
+        () => {
+          try {
+            const w = vid.videoWidth || 1280;
+            const h = vid.videoHeight || 720;
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(vid, 0, 0, w, h);
+            canvas.toBlob(
+              (blob) => {
+                cleanup();
+                if (blob) resolve(blob);
+                else reject(new Error("Could not encode video frame"));
+              },
+              "image/png"
+            );
+          } catch (err) {
+            cleanup();
+            reject(err);
+          }
+        },
+        { once: true }
+      );
+
+      vid.src = videoUrl;
+    });
   }
 
   function setAspect(aspect) {
@@ -184,8 +297,120 @@
     ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
   }
 
+  // Lightweight region highlighter state (`Mark area` on <Picture 1>)
+  const highlighter = {
+    img: null,
+    strokeCanvas: null,
+    drawing: false,
+    hasStrokes: false,
+    lastX: 0,
+    lastY: 0,
+  };
+
+  function redrawHighlightCanvas() {
+    const viewCanvas = qs("#highlight-canvas");
+    if (!viewCanvas || !highlighter.img || !highlighter.strokeCanvas) return;
+    const ctx = viewCanvas.getContext("2d");
+    ctx.clearRect(0, 0, viewCanvas.width, viewCanvas.height);
+    ctx.drawImage(highlighter.img, 0, 0, viewCanvas.width, viewCanvas.height);
+    ctx.save();
+    ctx.globalAlpha = 0.48;
+    ctx.drawImage(highlighter.strokeCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  function openHighlightModal() {
+    const ref0 = refs[0];
+    const modal = qs("#highlight-modal");
+    const viewCanvas = qs("#highlight-canvas");
+    if (!ref0 || !modal || !viewCanvas) return;
+
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      const maxDim = 1024;
+      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 512, img.naturalHeight || 512));
+      const w = Math.max(64, Math.round((img.naturalWidth || 512) * scale));
+      const h = Math.max(64, Math.round((img.naturalHeight || 512) * scale));
+      viewCanvas.width = w;
+      viewCanvas.height = h;
+
+      const sc = document.createElement("canvas");
+      sc.width = w;
+      sc.height = h;
+      highlighter.img = img;
+      highlighter.strokeCanvas = sc;
+      highlighter.hasStrokes = false;
+      highlighter.drawing = false;
+      redrawHighlightCanvas();
+      modal.classList.remove("hidden");
+    };
+    img.src = ref0.url;
+  }
+
+  function closeHighlightModal() {
+    qs("#highlight-modal")?.classList.add("hidden");
+    highlighter.drawing = false;
+  }
+
+  function bindHighlightCanvasEvents() {
+    const viewCanvas = qs("#highlight-canvas");
+    if (!viewCanvas) return;
+
+    const getCoords = (e) => {
+      const rect = viewCanvas.getBoundingClientRect();
+      const sx = viewCanvas.width / Math.max(1, rect.width);
+      const sy = viewCanvas.height / Math.max(1, rect.height);
+      return [(e.clientX - rect.left) * sx, (e.clientY - rect.top) * sy];
+    };
+
+    const paintSegment = (x0, y0, x1, y1) => {
+      if (!highlighter.strokeCanvas) return;
+      const sctx = highlighter.strokeCanvas.getContext("2d");
+      const radius = Math.max(16, Math.round(Math.min(viewCanvas.width, viewCanvas.height) * 0.045));
+      sctx.strokeStyle = "#ff3b3b";
+      sctx.fillStyle = "#ff3b3b";
+      sctx.lineWidth = radius * 2;
+      sctx.lineCap = "round";
+      sctx.lineJoin = "round";
+      sctx.beginPath();
+      sctx.moveTo(x0, y0);
+      sctx.lineTo(x1, y1);
+      sctx.stroke();
+      highlighter.hasStrokes = true;
+      redrawHighlightCanvas();
+    };
+
+    viewCanvas.addEventListener("pointerdown", (e) => {
+      if (!highlighter.strokeCanvas) return;
+      e.preventDefault();
+      viewCanvas.setPointerCapture?.(e.pointerId);
+      const [x, y] = getCoords(e);
+      highlighter.drawing = true;
+      highlighter.lastX = x;
+      highlighter.lastY = y;
+      paintSegment(x, y, x, y);
+    });
+
+    viewCanvas.addEventListener("pointermove", (e) => {
+      if (!highlighter.drawing) return;
+      e.preventDefault();
+      const [x, y] = getCoords(e);
+      paintSegment(highlighter.lastX, highlighter.lastY, x, y);
+      highlighter.lastX = x;
+      highlighter.lastY = y;
+    });
+
+    const stop = () => {
+      highlighter.drawing = false;
+    };
+    viewCanvas.addEventListener("pointerup", stop);
+    viewCanvas.addEventListener("pointercancel", stop);
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     scrollChatToBottom();
+    bindHighlightCanvasEvents();
 
     const chatScroll = qs("#chat-scroll");
     if (chatScroll && window.MutationObserver) {
@@ -316,6 +541,12 @@
         return;
       }
 
+      if (target.hasAttribute("data-video-pair")) {
+        videoPairMode = target.getAttribute("data-video-pair") || "start_end";
+        renderRefTray();
+        return;
+      }
+
       if (target.hasAttribute("data-remove-idx")) {
         const idx = Number(target.getAttribute("data-remove-idx"));
         if (!Number.isNaN(idx)) {
@@ -339,6 +570,216 @@
 
       const action = target.getAttribute("data-action");
       if (!action) return;
+
+      if (action === "toggle-star") {
+        const assetId = target.getAttribute("data-asset-id");
+        if (!assetId) return;
+        fetch("/api/assets/star", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ asset_id: assetId }),
+        })
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then((data) => {
+            target.setAttribute("data-starred", data.starred ? "true" : "false");
+            const poly = target.querySelector("polygon");
+            if (poly) {
+              poly.setAttribute("fill", data.starred ? "currentColor" : "none");
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (action === "upgrade-hd") {
+        addRefItem(
+          {
+            id: target.getAttribute("data-asset-id"),
+            url: target.getAttribute("data-asset-url"),
+            name: target.getAttribute("data-asset-name") || "draft.png",
+          },
+          true
+        );
+        setMode("best_image");
+        const origPrompt = (target.getAttribute("data-prompt") || "").trim();
+        if (promptInput) {
+          promptInput.value = origPrompt
+            ? `Refine <Picture 1> in high-definition realistic detail: ${origPrompt}`
+            : "Refine <Picture 1> in crisp high-definition detail, preserving composition and subject.";
+          autoResizeTextarea(promptInput);
+          promptInput.focus();
+        }
+        return;
+      }
+
+      if (action === "open-highlight") {
+        openHighlightModal();
+        return;
+      }
+
+      if (action === "close-highlight") {
+        closeHighlightModal();
+        return;
+      }
+
+      if (action === "clear-highlight") {
+        if (highlighter.strokeCanvas) {
+          const sctx = highlighter.strokeCanvas.getContext("2d");
+          sctx.clearRect(0, 0, highlighter.strokeCanvas.width, highlighter.strokeCanvas.height);
+          highlighter.hasStrokes = false;
+          redrawHighlightCanvas();
+        }
+        return;
+      }
+
+      if (action === "clear-ref-mark") {
+        if (refs[0]) {
+          delete refs[0].highlightGuideId;
+          delete refs[0].markedPreviewUrl;
+          syncHiddenRefInput();
+        }
+        return;
+      }
+
+      if (action === "apply-highlight") {
+        const viewCanvas = qs("#highlight-canvas");
+        if (!refs[0] || !viewCanvas || !highlighter.hasStrokes) {
+          closeHighlightModal();
+          return;
+        }
+        redrawHighlightCanvas();
+        const previewDataUrl = viewCanvas.toDataURL("image/jpeg", 0.85);
+        viewCanvas.toBlob(async (blob) => {
+          if (!blob || !refs[0]) {
+            closeHighlightModal();
+            return;
+          }
+          const fd = new FormData();
+          fd.append("files", blob, "highlight-guide.png");
+          showStatus("Saving highlighted area…");
+          try {
+            const resp = await fetch("/api/upload", { method: "POST", body: fd });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            const guideAsset = (data.assets || [])[0];
+            if (guideAsset && refs[0]) {
+              refs[0].highlightGuideId = guideAsset.id;
+              refs[0].markedPreviewUrl = previewDataUrl;
+              syncHiddenRefInput();
+            }
+            showStatus("");
+            closeHighlightModal();
+            if (promptInput) {
+              promptInput.placeholder =
+                "Describe what to change inside the highlighted area…";
+              promptInput.focus();
+            }
+          } catch (err) {
+            showStatus(`Could not save highlight: ${err.message || err}`, true);
+          }
+        }, "image/png");
+        return;
+      }
+
+      if (action === "polish-prompt") {
+        const raw = (promptInput?.value || "").trim();
+        if (!raw) {
+          showStatus("Type a short idea first, then click Polish.");
+          promptInput?.focus();
+          return;
+        }
+        const polishBtn = qs("#polish-btn");
+        const undoBtn = qs("#undo-polish-btn");
+        if (polishBtn) polishBtn.disabled = true;
+        fetch("/api/polish-prompt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: raw,
+            mode: qs("#mode-input")?.value || "auto",
+            ref_count: refs.length,
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then((data) => {
+            if (data.polished && promptInput && data.polished !== raw) {
+              prePolishPrompt = raw;
+              promptInput.value = data.polished;
+              autoResizeTextarea(promptInput);
+              undoBtn?.classList.remove("hidden");
+              undoBtn?.classList.add("flex");
+              promptInput.focus();
+            }
+            showStatus("");
+          })
+          .catch((err) => {
+            showStatus(`Could not polish prompt: ${err.message || err}`, true);
+          })
+          .finally(() => {
+            if (polishBtn) polishBtn.disabled = false;
+          });
+        return;
+      }
+
+      if (action === "undo-polish") {
+        if (prePolishPrompt !== null && promptInput) {
+          promptInput.value = prePolishPrompt;
+          prePolishPrompt = null;
+          autoResizeTextarea(promptInput);
+          promptInput.focus();
+        }
+        const undoBtn = qs("#undo-polish-btn");
+        undoBtn?.classList.add("hidden");
+        undoBtn?.classList.remove("flex");
+        return;
+      }
+
+      if (action === "swap-pair") {
+        if (refs.length === 2) {
+          const tmp = refs[0];
+          refs[0] = refs[1];
+          refs[1] = tmp;
+          syncHiddenRefInput();
+        }
+        return;
+      }
+
+      if (action === "extend-video") {
+        const videoUrl = target.getAttribute("data-video-url");
+        if (!videoUrl) return;
+        showStatus("Capturing final frame to continue clip…");
+        extractVideoLastFrameBlob(videoUrl)
+          .then(async (blob) => {
+            refs.length = 0;
+            syncHiddenRefInput();
+            const file = new File([blob], "last-frame.png", { type: "image/png" });
+            await uploadFiles([file]);
+            setMode("video");
+            setDuration("5");
+            if (promptInput) {
+              promptInput.placeholder =
+                "Describe what happens next in the scene (motion & audio)…";
+              promptInput.focus();
+            }
+          })
+          .catch((err) => {
+            showStatus(`Could not capture last frame: ${err.message || err}`, true);
+          });
+        return;
+      }
+
+      if (action === "cancel-job") {
+        const jobId = target.getAttribute("data-job-id");
+        if (!jobId) return;
+        target.disabled = true;
+        target.textContent = "Canceling…";
+        fetch("/api/jobs/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ job_id: jobId }),
+        }).catch(() => {});
+        return;
+      }
 
       if (action === "iterate") {
         addRefItem(

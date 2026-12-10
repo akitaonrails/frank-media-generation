@@ -29,17 +29,25 @@ Click **Animate Clip** on any image (or switch to **Video + Audio** mode) to gen
 
 ## Key Features
 
-- **Zero Node Wiring**: One prompt box, drag/paste/upload tray for `1–16` reference images, and optional override pills (`Mode`, `Aspect`, `Video Duration`).
+- **Zero Node Wiring & Calm Non-Specialist UI**: One prompt box, drag/paste/upload tray for `1–16` reference images, 1-click **Polish** (+ **Undo**) prompt expander, and 4 simple mode pills (`Auto`, `Image`, `Fast Draft`, `Video`).
+- **Live Step-by-Step Previews & Smart Queue**:
+  - Streams live latent preview thumbnails (`--preview-method auto` / `taeh3`) directly inside the progress card as each step denoises, with 1-click **Cancel** (calling ComfyUI `POST /interrupt` on active runs or removing queued items).
+  - **Warm-stack queue affinity** runs queued jobs targeting the already-loaded 50 GB GPU stack first so unified VRAM isn't thrashed over NFS, and uses an **activity-aware timeout** that resets whenever steps progress or AMD GPU utilization is active.
+- **Pinpoint `Mark area` Highlighter & Video Storytelling**:
+  - Paint a quick highlight over any object on `<Picture 1>` via **Mark area** — passes both the clean original and highlighted region guide to `Qwen3-VL-32B` without manual alpha masks or duplicate chips.
+  - **Extend +5s** on any generated video captures the final frame automatically to continue the scene, and attaching 2 frames in `Video` mode enables 1-click **Start Frame → End Frame** transitions (`⇄` Swap or `Characters` cast mode).
+- **Cross-Session Media Gallery, Favorites (`★`) & Fast Draft → HD Upgrade**:
+  - Switch between **Studio** and **Gallery** (`All / Favorites / Images / Videos` + prompt search), star favorite creations, and click **Upgrade to HD** on 8-step `Fast Draft` (`MOSS`) outputs to refine winners in 2K `MiniMax H3`.
 - **Built-In AI Director**:
-  - Automatically routes prompts and references across **7 ROCm-validated headless pipelines**.
+  - Automatically routes prompts and references across **7 ROCm-validated headless pipelines**, with Strix-Halo-tuned `540p` balanced video defaults (~3.2× faster 3D attention; write `"720p"` or `"hd video"` to step up to `1344×768`).
   - Supports **conversational follow-ups** — editing or animating the previous image in a thread without re-uploading it.
   - Normalizes human shorthands (`@1`, `@img2`, `ref 2`, `image 3`) into the 1-based `<Picture K>` conditioning tokens expected by `Qwen3-VL-32B`, and auto-matches `<Picture 1>`'s aspect ratio on edits unless overridden.
-  - Optional integration with **[llama-swap](https://github.com/mostlygeek/llama-swap)** (or any OpenAI-compatible local LLM) for prompt enrichment, automatically calling `/unload` afterwards so LLM weights never collide with 46–52 GB diffusion stacks.
+  - Optional integration with **[llama-swap](https://github.com/mostlygeek/llama-swap)** (or any OpenAI-compatible local LLM) for prompt enrichment when the GPU is idle, automatically calling `/unload` afterwards so LLM weights never collide with 46–52 GB diffusion stacks.
 - **`media-swap` GPU Lifecycle Orchestrator (Built for 64+ GB Unified Memory)**:
   - Guarantees **single-stack exclusivity**: unloads (`POST /free`) and stops any previous ComfyUI stack before starting a different one.
   - **Type-locked Docker socket safety**: Scoped at the Rust enum level (`StackKind`) to inspect, start, stop, or recreate **only** `comfyui-moss-image`, `comfyui-minimax-image`, and `comfyui-minimax` — incapable of touching any other container on your server.
-  - **Prune-resilient**: If a weekly `docker system prune` removes stopped GPU containers, Frank Media recreates them automatically from the exact ROCm `gfx1151` specification.
-  - **Idle TTL Auto-Unload**: Automatically stops the active GPU container after `IDLE_TTL_SECS` (default 10 minutes) of inactivity so unified VRAM returns to baseline.
+  - **NFS-optimized & prune-resilient**: Recreates pruned GPU containers automatically with `--disable-mmap --preview-method auto` (preventing `safetensors` `mmap` page-cache thrashing over NFS inside 32 GB container cgroups).
+  - **Idle TTL Auto-Unload**: Automatically stops the active GPU container after `IDLE_TTL_SECS` (default 30 minutes) of inactivity so unified VRAM returns to baseline.
 - **Tiny, Fast Rust Binary**: Built on `tokio-rs/topcoat` (`0.12.1`) with compile-time Tailwind CSS, bundled `rusqlite` SQLite persistence, and zero Node.js or client WASM runtime (~18 MB release binary + ~108 KB hashed static assets, <30 MB RAM idle).
 
 ---
@@ -152,8 +160,9 @@ COMFYUI_CACHE_HOST_DIR=/srv/comfyui/cache
 VIDEO_GID=485
 RENDER_GID=488
 
-# Auto-stop active GPU container after 10 minutes idle
-IDLE_TTL_SECS=600
+# Auto-stop active GPU container after 30 minutes idle
+IDLE_TTL_SECS=1800
+GENERATION_TIMEOUT_SECS=3600
 ```
 
 > **SELinux Note (openSUSE MicroOS / Fedora):** `docker-compose.yml` already sets `security_opt: [label:disable]` and avoids `:Z` mount suffixes (which break SQLite WAL files and fail on NFS mounts). Do **not** append `:Z` to volume paths.
@@ -227,9 +236,9 @@ HOST=0.0.0.0 PORT=3110 \
 | `COMFYUI_CACHE_HOST_DIR` | `/srv/comfyui/cache` | Host path to shared HuggingFace / Torch / XDG caches |
 | `VIDEO_GID` / `RENDER_GID` | `485` / `488` | Host GIDs for `/dev/kfd` & `/dev/dri` ROCm passthrough |
 | `CONTAINER_MEM_LIMIT_GB` | `32` | Per-ComfyUI-container host RAM ceiling (protects unified-memory hosts from system OOM) |
-| `IDLE_TTL_SECS` | `600` | Seconds of inactivity before unloading models and stopping the active GPU container |
+| `IDLE_TTL_SECS` | `1800` | Seconds of inactivity before unloading models and stopping the active GPU container |
 | `STARTUP_TIMEOUT_SECS` | `3600` | Max wait for container readiness (sized for first-boot multi-GB model downloads) |
-| `GENERATION_TIMEOUT_SECS` | `1800` | Max wait for a single image/video generation |
+| `GENERATION_TIMEOUT_SECS` | `3600` | Activity-aware inactivity timeout per generation (resets while sampler steps or GPU compute progress; 3× hard cap) |
 | `LLAMA_SWAP_URL` | *(empty)* | Optional `llama-swap` base URL (calls `/unload` before booting heavy GPU stacks) |
 | `DIRECTOR_LLM_MODEL` | *(empty)* | Optional model ID on `LLAMA_SWAP_URL` for LLM prompt expansion |
 

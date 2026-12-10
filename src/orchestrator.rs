@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -9,15 +9,15 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    comfy::ComfyClient,
+    comfy::{ComfyClient, ComfyStageKind, JobCanceledError, is_job_canceled},
     config::{AppConfig, BackendMode, StackKind},
     db::{AssistantCompletion, Db, MediaAsset, NewGenerationTurn},
-    director::{AiDirector, AspectPreset, DirectorInput, RequestedMode},
+    director::{AiDirector, AspectPreset, DirectorInput, RequestedMode, VideoPairMode},
     docker_ctl::{DockerController, VramReading, read_amd_vram},
     mock_backend::run_mock_generation,
     workflows::WorkflowSpec,
@@ -33,13 +33,22 @@ pub enum JobPhase {
     Sampling,
     Saving,
     Completed,
+    Canceled,
     Failed,
 }
 
 impl JobPhase {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+        matches!(self, Self::Completed | Self::Canceled | Self::Failed)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueItemSummary {
+    pub job_id: String,
+    pub thread_id: String,
+    pub prompt_preview: String,
+    pub kind_label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +64,7 @@ pub struct JobSnapshot {
     pub workflow_label: Option<String>,
     pub stack_name: Option<String>,
     pub director_notes: Option<String>,
+    pub preview_data_url: Option<String>,
     pub error: Option<String>,
     pub output_asset: Option<MediaAsset>,
 }
@@ -67,6 +77,7 @@ pub struct GpuStatusSnapshot {
     pub status_text: String,
     pub idle_remaining_secs: Option<u64>,
     pub vram: VramReading,
+    pub queued_jobs: Vec<QueueItemSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,13 +88,53 @@ pub struct SubmitGenerationRequest {
     pub aspect: AspectPreset,
     pub duration_secs: Option<f64>,
     pub reference_asset_ids: Vec<String>,
+    pub highlight_guide_asset_id: Option<String>,
     pub explicit_seed: Option<u64>,
+    pub video_pair_mode: VideoPairMode,
 }
 
 struct ActiveRuntimeState {
     active_stack: Option<StackKind>,
     last_activity: Option<Instant>,
     busy_job_id: Option<String>,
+}
+
+struct QueuedJob {
+    job_id: String,
+    assistant_msg_id: String,
+    req: SubmitGenerationRequest,
+    latest_thread_image: Option<MediaAsset>,
+    estimated_stack: StackKind,
+    prompt_preview: String,
+    job_tx: watch::Sender<JobSnapshot>,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+/// Pure stack-affinity queue selector:
+/// If `warm_stack` is currently loaded in unified VRAM, prefer the earliest queued job
+/// targeting `warm_stack` so back-to-back tasks don't swap 50 GB over NFS unnecessarily;
+/// otherwise fall back to strict FIFO (`0`).
+pub fn pick_next_queued_index(
+    queued_stacks: &[StackKind],
+    warm_stack: Option<StackKind>,
+) -> Option<usize> {
+    if queued_stacks.is_empty() {
+        return None;
+    }
+    if let Some(warm) = warm_stack
+        && let Some(idx) = queued_stacks.iter().position(|s| *s == warm)
+    {
+        return Some(idx);
+    }
+    Some(0)
+}
+
+fn friendly_stack_tag(stack: StackKind) -> &'static str {
+    match stack {
+        StackKind::MossImage => "Fast Draft",
+        StackKind::MinimaxImage => "Image",
+        StackKind::MinimaxVideo => "Video",
+    }
 }
 
 pub struct MediaOrchestrator {
@@ -95,8 +146,11 @@ pub struct MediaOrchestrator {
     /// Single-flight GPU lock: ensures at most ONE heavy ROCm generation or stack switch runs at a time.
     gpu_lock: Mutex<()>,
     runtime_state: Mutex<ActiveRuntimeState>,
+    pending_queue: Mutex<VecDeque<QueuedJob>>,
+    queue_notify: Notify,
     gpu_tx: watch::Sender<GpuStatusSnapshot>,
     jobs: RwLock<HashMap<String, watch::Sender<JobSnapshot>>>,
+    cancel_tokens: RwLock<HashMap<String, watch::Sender<bool>>>,
 }
 
 impl MediaOrchestrator {
@@ -108,12 +162,13 @@ impl MediaOrchestrator {
             active_stack: None,
             busy_job_id: None,
             status_text: if cfg.backend_mode == BackendMode::Mock {
-                "Mock Engine Ready".to_string()
+                "Ready".to_string()
             } else {
-                "GPU Idle • Baseline VRAM".to_string()
+                "GPU Idle".to_string()
             },
             idle_remaining_secs: None,
             vram: initial_vram,
+            queued_jobs: Vec::new(),
         };
         let (gpu_tx, _) = watch::channel(initial_gpu);
 
@@ -129,10 +184,14 @@ impl MediaOrchestrator {
                 last_activity: None,
                 busy_job_id: None,
             }),
+            pending_queue: Mutex::new(VecDeque::new()),
+            queue_notify: Notify::new(),
             gpu_tx,
             jobs: RwLock::new(HashMap::new()),
+            cancel_tokens: RwLock::new(HashMap::new()),
         });
 
+        Self::spawn_queue_worker(Arc::clone(&orch));
         Self::spawn_watchdog(Arc::clone(&orch));
         orch
     }
@@ -151,6 +210,21 @@ impl MediaOrchestrator {
             .expect("jobs lock")
             .get(job_id)
             .map(|tx| tx.subscribe())
+    }
+
+    pub async fn polish_prompt(
+        &self,
+        raw_prompt: &str,
+        mode: RequestedMode,
+        ref_count: usize,
+    ) -> String {
+        let allow_llm = {
+            let st = self.runtime_state.lock().await;
+            st.active_stack.is_none() && st.busy_job_id.is_none()
+        };
+        self.director
+            .polish_prompt(&self.cfg, raw_prompt, mode, ref_count, allow_llm)
+            .await
     }
 
     pub async fn enqueue_generation(
@@ -172,56 +246,212 @@ impl MediaOrchestrator {
         let latest_thread_image = self.db.latest_thread_image_asset(&req.thread_id)?;
         let turns = self.db.create_generation_turn(&turn)?;
 
+        let estimated_stack = AiDirector::estimate_target_stack(
+            &req.prompt,
+            req.mode,
+            !req.reference_asset_ids.is_empty(),
+            latest_thread_image.is_some(),
+        );
+        let prompt_preview = if req.prompt.trim().is_empty() {
+            "Animate reference frame".to_string()
+        } else {
+            let s: String = req.prompt.trim().chars().take(48).collect();
+            if req.prompt.trim().chars().count() > 48 {
+                format!("{s}…")
+            } else {
+                s
+            }
+        };
+
         let init_snap = JobSnapshot {
             job_id: job_id.clone(),
             thread_id: req.thread_id.clone(),
             assistant_message_id: turns.assistant_message_id.clone(),
             phase: JobPhase::Queued,
-            detail: "Queued for Strix Halo GPU…".to_string(),
+            detail: "Queued…".to_string(),
             step: 0,
             total_steps: 10,
-            percent: 2,
+            percent: 3,
             workflow_label: None,
-            stack_name: None,
+            stack_name: Some(estimated_stack.display_name().to_string()),
             director_notes: None,
+            preview_data_url: None,
             error: None,
             output_asset: None,
         };
 
         let (job_tx, _) = watch::channel(init_snap);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
         self.jobs
             .write()
             .expect("jobs lock")
             .insert(job_id.clone(), job_tx.clone());
+        self.cancel_tokens
+            .write()
+            .expect("cancel_tokens lock")
+            .insert(job_id.clone(), cancel_tx);
 
-        let this = Arc::clone(self);
-        let jid = job_id.clone();
-        let assistant_id = turns.assistant_message_id.clone();
-
-        tokio::spawn(async move {
-            if let Err(err) = this
-                .run_job(
-                    jid.clone(),
-                    assistant_id.clone(),
-                    req,
-                    latest_thread_image,
-                    job_tx.clone(),
-                )
-                .await
-            {
-                let msg = format!("{err:#}");
-                error!("Generation job {jid} failed: {msg}");
-                let _ = this.db.fail_assistant_message(&assistant_id, &msg);
+        {
+            let mut q = self.pending_queue.lock().await;
+            let pos = q.len() + 1;
+            let is_gpu_busy = self.runtime_state.lock().await.busy_job_id.is_some();
+            if is_gpu_busy || pos > 1 {
                 job_tx.send_modify(|s| {
-                    s.phase = JobPhase::Failed;
-                    s.detail = "Generation failed".to_string();
-                    s.error = Some(msg);
+                    s.detail = format!("In queue (#{pos}) — starts automatically…");
                 });
             }
-            this.finish_job_accounting(&jid).await;
-        });
+            q.push_back(QueuedJob {
+                job_id: job_id.clone(),
+                assistant_msg_id: turns.assistant_message_id.clone(),
+                req,
+                latest_thread_image,
+                estimated_stack,
+                prompt_preview,
+                job_tx,
+                cancel_rx,
+            });
+        }
+
+        let cur_text = self.gpu_tx.borrow().status_text.clone();
+        self.refresh_gpu_snapshot(&cur_text).await;
+        self.queue_notify.notify_one();
 
         Ok((job_id, turns.assistant_message_id))
+    }
+
+    /// Cancel either a waiting queued job (removing it immediately before GPU execution)
+    /// or the currently running job (signaling cancellation + calling ComfyUI `/interrupt`).
+    pub async fn cancel_job(&self, job_id: &str) -> Result<bool> {
+        // 1. Check waiting queue first
+        let removed_queued = {
+            let mut q = self.pending_queue.lock().await;
+            if let Some(pos) = q.iter().position(|item| item.job_id == job_id) {
+                let item = q.remove(pos);
+                for (idx, waiting) in q.iter().enumerate() {
+                    let num = idx + 1;
+                    waiting.job_tx.send_modify(|s| {
+                        s.detail = format!("In queue (#{num}) — starts automatically…");
+                    });
+                }
+                item
+            } else {
+                None
+            }
+        };
+
+        if let Some(item) = removed_queued {
+            let _ = self.db.cancel_assistant_message(&item.assistant_msg_id);
+            item.job_tx.send_modify(|s| {
+                s.phase = JobPhase::Canceled;
+                s.detail = "Canceled".to_string();
+                s.preview_data_url = None;
+                s.error = None;
+            });
+            self.cancel_tokens
+                .write()
+                .expect("cancel_tokens lock")
+                .remove(job_id);
+            let cur_text = self.gpu_tx.borrow().status_text.clone();
+            self.refresh_gpu_snapshot(&cur_text).await;
+            return Ok(true);
+        }
+
+        // 2. Otherwise check active running job token
+        let maybe_tx = self
+            .cancel_tokens
+            .read()
+            .expect("cancel_tokens lock")
+            .get(job_id)
+            .cloned();
+        if let Some(tx) = maybe_tx {
+            let _ = tx.send(true);
+            if self.cfg.backend_mode == BackendMode::ComfyUi {
+                let active_stack = self.runtime_state.lock().await.active_stack;
+                if let Some(stack) = active_stack {
+                    let url = self.cfg.base_url_for(stack);
+                    let _ = self.comfy.interrupt(url).await;
+                }
+            }
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn spawn_queue_worker(orch: Arc<Self>) {
+        tokio::spawn(async move {
+            loop {
+                let next_job = {
+                    let warm_stack = orch.runtime_state.lock().await.active_stack;
+                    let mut q = orch.pending_queue.lock().await;
+                    let stacks: Vec<StackKind> = q.iter().map(|j| j.estimated_stack).collect();
+                    if let Some(idx) = pick_next_queued_index(&stacks, warm_stack) {
+                        let picked = q.remove(idx);
+                        for (rem_idx, waiting) in q.iter().enumerate() {
+                            let num = rem_idx + 1;
+                            waiting.job_tx.send_modify(|s| {
+                                s.detail = format!("In queue (#{num}) — starts automatically…");
+                            });
+                        }
+                        picked
+                    } else {
+                        None
+                    }
+                };
+
+                let Some(job) = next_job else {
+                    orch.queue_notify.notified().await;
+                    continue;
+                };
+
+                let cur_text = orch.gpu_tx.borrow().status_text.clone();
+                orch.refresh_gpu_snapshot(&cur_text).await;
+
+                let jid = job.job_id.clone();
+                let assistant_id = job.assistant_msg_id.clone();
+                let job_tx = job.job_tx.clone();
+
+                if let Err(err) = orch
+                    .run_job(
+                        jid.clone(),
+                        assistant_id.clone(),
+                        job.req,
+                        job.latest_thread_image,
+                        job_tx.clone(),
+                        job.cancel_rx,
+                    )
+                    .await
+                {
+                    if is_job_canceled(&err) {
+                        info!("Generation job {jid} canceled by user");
+                        let _ = orch.db.cancel_assistant_message(&assistant_id);
+                        job_tx.send_modify(|s| {
+                            s.phase = JobPhase::Canceled;
+                            s.detail = "Canceled".to_string();
+                            s.preview_data_url = None;
+                            s.error = None;
+                        });
+                    } else {
+                        let msg = format!("{err:#}");
+                        error!("Generation job {jid} failed: {msg}");
+                        let _ = orch.db.fail_assistant_message(&assistant_id, &msg);
+                        job_tx.send_modify(|s| {
+                            s.phase = JobPhase::Failed;
+                            s.detail = "Generation failed".to_string();
+                            s.preview_data_url = None;
+                            s.error = Some(msg);
+                        });
+                    }
+                }
+
+                orch.cancel_tokens
+                    .write()
+                    .expect("cancel_tokens lock")
+                    .remove(&jid);
+                orch.finish_job_accounting(&jid).await;
+            }
+        });
     }
 
     pub async fn free_gpu_now(&self) -> Result<String> {
@@ -263,11 +493,18 @@ impl MediaOrchestrator {
         req: SubmitGenerationRequest,
         latest_thread_image: Option<MediaAsset>,
         job_tx: watch::Sender<JobSnapshot>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        if *cancel_rx.borrow() {
+            return Err(JobCanceledError.into());
+        }
         let started_at = Instant::now();
 
         // Acquire single-flight GPU lock
         let _gpu_guard = self.gpu_lock.lock().await;
+        if *cancel_rx.borrow() {
+            return Err(JobCanceledError.into());
+        }
 
         {
             let mut st = self.runtime_state.lock().await;
@@ -282,6 +519,10 @@ impl MediaOrchestrator {
         });
 
         let explicit_refs = self.db.get_assets_ordered(&req.reference_asset_ids)?;
+        let highlight_guide_ref = match req.highlight_guide_asset_id.as_deref() {
+            Some(gid) if !gid.trim().is_empty() => self.db.get_asset(gid.trim())?,
+            _ => None,
+        };
         let plan = self
             .director
             .plan(
@@ -292,8 +533,10 @@ impl MediaOrchestrator {
                     aspect: req.aspect,
                     requested_duration_secs: req.duration_secs,
                     explicit_refs,
+                    highlight_guide_ref,
                     latest_thread_image,
                     explicit_seed: req.explicit_seed,
+                    video_pair_mode: req.video_pair_mode,
                 },
             )
             .await;
@@ -343,19 +586,26 @@ impl MediaOrchestrator {
                 filename_prefix: format!("frank_{}", &job_id[..8]),
             };
 
-            run_mock_generation(&spec, |step, total, detail| {
-                let pct = 15 + ((step * 78) / total.max(1));
-                job_tx.send_modify(|s| {
-                    s.phase = JobPhase::Sampling;
-                    s.step = step;
-                    s.total_steps = total;
-                    s.percent = pct.min(95);
-                    s.detail = detail.to_string();
-                });
-            })
+            run_mock_generation(
+                &spec,
+                cancel_rx.clone(),
+                |step, total, detail, preview_url| {
+                    let pct = 15 + ((step * 78) / total.max(1));
+                    job_tx.send_modify(|s| {
+                        s.phase = JobPhase::Sampling;
+                        s.step = step;
+                        s.total_steps = total;
+                        s.percent = pct.min(95);
+                        s.detail = detail.to_string();
+                        if let Some(url) = preview_url {
+                            s.preview_data_url = Some(url);
+                        }
+                    });
+                },
+            )
             .await?
         } else {
-            self.ensure_exclusive_rocm_stack(target_stack, &job_tx)
+            self.ensure_exclusive_rocm_stack(target_stack, &job_tx, cancel_rx.clone())
                 .await?;
 
             let base_url = self.cfg.base_url_for(target_stack);
@@ -370,7 +620,7 @@ impl MediaOrchestrator {
                         plan.effective_refs.len(),
                         target_stack.display_name()
                     );
-                    s.percent = 20;
+                    s.percent = s.percent.max(23);
                 });
 
                 for (idx, asset) in plan.effective_refs.iter().enumerate() {
@@ -405,28 +655,73 @@ impl MediaOrchestrator {
             job_tx.send_modify(|s| {
                 s.phase = JobPhase::Sampling;
                 s.detail = format!("Submitting workflow to {}…", target_stack.display_name());
-                s.percent = 24;
+                s.percent = s.percent.max(24);
             });
 
+            let exec_started = Instant::now();
             self.comfy
                 .execute_workflow(
                     base_url,
                     &spec,
                     Duration::from_secs(self.cfg.generation_timeout_secs),
+                    cancel_rx,
                     |tick| {
-                        let pct = if tick.step > 0 {
-                            25 + ((tick.step * 68) / tick.total_steps.max(1))
-                        } else {
-                            job_tx.borrow().percent.max(25)
+                        let (pct, next_step, detail) = match tick.stage_kind {
+                            ComfyStageKind::LoadingOrEncoding => {
+                                let vram = read_amd_vram();
+                                let elapsed = exec_started.elapsed().as_secs();
+                                let detail = if vram.available {
+                                    if elapsed >= 10 {
+                                        format!(
+                                            "{} ({:.1} GB UMA allocated • {})",
+                                            tick.detail,
+                                            vram.used_gb(),
+                                            format_elapsed_mmss(elapsed)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} ({:.1} GB UMA allocated)",
+                                            tick.detail,
+                                            vram.used_gb()
+                                        )
+                                    }
+                                } else if elapsed >= 10 {
+                                    format!("{} ({})", tick.detail, format_elapsed_mmss(elapsed))
+                                } else {
+                                    tick.detail
+                                };
+                                (25, 0, detail)
+                            }
+                            ComfyStageKind::SamplingSteps => {
+                                let pct = if tick.step > 0 {
+                                    26 + ((tick.step * 66) / tick.total_steps.max(1))
+                                } else {
+                                    26
+                                };
+                                (pct.min(92), tick.step, tick.detail)
+                            }
+                            ComfyStageKind::PostProcessing => {
+                                let pct = if tick.step > 0 && tick.total_steps > 0 {
+                                    93 + ((tick.step * 3) / tick.total_steps.max(1))
+                                } else {
+                                    93
+                                };
+                                (pct.min(96), 0, tick.detail)
+                            }
                         };
                         job_tx.send_modify(|s| {
                             s.phase = JobPhase::Sampling;
-                            if tick.step > 0 {
-                                s.step = tick.step;
+                            s.step = next_step;
+                            if tick.stage_kind == ComfyStageKind::SamplingSteps
+                                && tick.total_steps > 0
+                            {
                                 s.total_steps = tick.total_steps;
                             }
-                            s.percent = pct.min(95);
-                            s.detail = tick.detail;
+                            s.percent = s.percent.max(pct).min(96);
+                            s.detail = detail;
+                            if let Some(preview) = tick.preview_data_url {
+                                s.preview_data_url = Some(preview);
+                            }
                         });
                     },
                 )
@@ -468,6 +763,7 @@ impl MediaOrchestrator {
             s.step = s.total_steps;
             s.percent = 100;
             s.detail = format!("Completed in {:.1}s", (elapsed_ms as f64) / 1000.0);
+            s.preview_data_url = None;
             s.output_asset = Some(saved_asset);
         });
 
@@ -478,7 +774,11 @@ impl MediaOrchestrator {
         &self,
         target: StackKind,
         job_tx: &watch::Sender<JobSnapshot>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        if *cancel_rx.borrow() {
+            return Err(JobCanceledError.into());
+        }
         let base_url = self.cfg.base_url_for(target);
 
         // Stop any OTHER running ComfyUI container first so 64 GB unified memory is never double-booked
@@ -538,6 +838,9 @@ impl MediaOrchestrator {
             let deadline =
                 Instant::now() + Duration::from_secs(self.cfg.startup_timeout_secs.max(30));
             while !self.comfy.is_ready(base_url).await {
+                if *cancel_rx.borrow() {
+                    return Err(JobCanceledError.into());
+                }
                 if Instant::now() >= deadline {
                     bail!(
                         "Timed out waiting for {} at {} after {}s",
@@ -547,14 +850,33 @@ impl MediaOrchestrator {
                     );
                 }
                 if self.cfg.manage_containers
-                    && let Some(log_line) = self.docker.latest_status_log(target).await
+                    && let Some(prog) = self.docker.latest_startup_progress(target).await
                 {
+                    let boot_pct = prog
+                        .sub_percent
+                        .map(|sub| 13 + ((sub.min(100) * 9) / 100))
+                        .unwrap_or(14);
                     job_tx.send_modify(|s| {
                         s.phase = JobPhase::StartingGpu;
-                        s.detail = format!("{}: {log_line}", target.display_name());
+                        s.percent = s.percent.max(boot_pct).min(22);
+                        s.detail = format!("{}: {}", target.display_name(), prog.detail);
                     });
+                    if let Some(sub) = prog.sub_percent {
+                        self.refresh_gpu_snapshot(&format!(
+                            "Booting {} ({sub}%)…",
+                            target.display_name()
+                        ))
+                        .await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return Err(JobCanceledError.into());
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
             }
         }
 
@@ -625,6 +947,7 @@ impl MediaOrchestrator {
             duration_secs,
             byte_size: bytes.len() as u64,
             sha256,
+            starred: false,
             created_at: Utc::now().to_rfc3339(),
         };
         self.db.insert_asset(&asset)?;
@@ -641,7 +964,7 @@ impl MediaOrchestrator {
             st.active_stack
         };
         let label = match active_name {
-            Some(stack) => format!("{} Warm (Idle TTL)", stack.display_name()),
+            Some(stack) => format!("{} Ready", friendly_stack_tag(stack)),
             None => "GPU Idle".to_string(),
         };
         self.refresh_gpu_snapshot(&label).await;
@@ -649,6 +972,17 @@ impl MediaOrchestrator {
 
     async fn refresh_gpu_snapshot(&self, status_override: &str) {
         let vram = read_amd_vram();
+        let queued_jobs = {
+            let q = self.pending_queue.lock().await;
+            q.iter()
+                .map(|item| QueueItemSummary {
+                    job_id: item.job_id.clone(),
+                    thread_id: item.req.thread_id.clone(),
+                    prompt_preview: item.prompt_preview.clone(),
+                    kind_label: friendly_stack_tag(item.estimated_stack).to_string(),
+                })
+                .collect()
+        };
         let st = self.runtime_state.lock().await;
         let idle_remaining_secs = match (st.active_stack, st.busy_job_id.as_ref(), st.last_activity)
         {
@@ -665,6 +999,7 @@ impl MediaOrchestrator {
             status_text: status_override.to_string(),
             idle_remaining_secs,
             vram,
+            queued_jobs,
         };
         drop(st);
         let _ = self.gpu_tx.send(snap);
@@ -724,5 +1059,111 @@ impl MediaOrchestrator {
                 orch.refresh_gpu_snapshot(&current_text).await;
             }
         });
+    }
+}
+
+fn format_elapsed_mmss(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 {
+        format!("{mins}m {rem:02}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_next_queued_index_prefers_warm_stack_with_fifo_fallback() {
+        let queue = vec![
+            StackKind::MinimaxVideo,
+            StackKind::MinimaxImage,
+            StackKind::MinimaxImage,
+        ];
+        // When MiniMax Image is warm in VRAM, pick index 1 (earliest matching image job) instead of thrashing 50 GB!
+        assert_eq!(
+            pick_next_queued_index(&queue, Some(StackKind::MinimaxImage)),
+            Some(1)
+        );
+        // When MOSS is warm (no matching job), fall back to FIFO index 0
+        assert_eq!(
+            pick_next_queued_index(&queue, Some(StackKind::MossImage)),
+            Some(0)
+        );
+        // When GPU is cold (`None`), fall back to FIFO index 0
+        assert_eq!(pick_next_queued_index(&queue, None), Some(0));
+        assert_eq!(
+            pick_next_queued_index(&[], Some(StackKind::MinimaxImage)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_running_and_queued_jobs_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("frank-qtest-{}", Uuid::new_v4()));
+        let mut cfg = AppConfig::from_env();
+        cfg.backend_mode = BackendMode::Mock;
+        cfg.db_path = tmp.join("test.sqlite3");
+        cfg.media_dir = tmp.join("media");
+        cfg.manage_containers = false;
+
+        let db = Db::open(&cfg.db_path).unwrap();
+        let thread = db.ensure_default_thread().unwrap();
+        let orch = MediaOrchestrator::new(cfg, db.clone());
+
+        let (job1, msg1) = orch
+            .enqueue_generation(SubmitGenerationRequest {
+                thread_id: thread.id.clone(),
+                prompt: "First running prompt".into(),
+                mode: RequestedMode::FastImage,
+                aspect: AspectPreset::Square1x1,
+                duration_secs: None,
+                reference_asset_ids: vec![],
+                highlight_guide_asset_id: None,
+                explicit_seed: Some(1),
+                video_pair_mode: VideoPairMode::Auto,
+            })
+            .await
+            .unwrap();
+
+        let (job2, msg2) = orch
+            .enqueue_generation(SubmitGenerationRequest {
+                thread_id: thread.id.clone(),
+                prompt: "Second queued prompt".into(),
+                mode: RequestedMode::BestImage,
+                aspect: AspectPreset::Square1x1,
+                duration_secs: None,
+                reference_asset_ids: vec![],
+                highlight_guide_asset_id: None,
+                explicit_seed: Some(2),
+                video_pair_mode: VideoPairMode::Auto,
+            })
+            .await
+            .unwrap();
+
+        // Cancel job2 while it is still waiting in the queue
+        assert!(orch.cancel_job(&job2).await.unwrap());
+        let snap2 = orch.subscribe_job(&job2).unwrap().borrow().clone();
+        assert_eq!(snap2.phase, JobPhase::Canceled);
+        assert_eq!(db.get_message(&msg2).unwrap().unwrap().status, "canceled");
+
+        // Cancel job1 while it is actively running in mock mode
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(orch.cancel_job(&job1).await.unwrap());
+
+        let mut rx1 = orch.subscribe_job(&job1).unwrap();
+        for _ in 0..20 {
+            if rx1.borrow().phase.is_terminal() {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), rx1.changed()).await;
+        }
+        assert_eq!(rx1.borrow().phase, JobPhase::Canceled);
+        assert_eq!(db.get_message(&msg1).unwrap().unwrap().status, "canceled");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

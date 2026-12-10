@@ -5,31 +5,67 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::{comfy::ComfyGeneratedFile, workflows::WorkflowSpec};
+use crate::{
+    comfy::{ComfyGeneratedFile, JobCanceledError, parse_comfy_binary_preview},
+    workflows::WorkflowSpec,
+};
 
 /// Local mock generator for `BACKEND_MODE=mock` and automated integration/browser tests.
-/// Produces rich procedural landscape PNG images and valid H.264+AAC MP4 clips while emitting realistic step ticks.
+/// Produces rich procedural landscape PNG images and valid H.264+AAC MP4 clips while emitting realistic step ticks
+/// and progressive sharpening preview thumbnails.
 pub async fn run_mock_generation<F>(
     spec: &WorkflowSpec,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mut on_step: F,
 ) -> Result<ComfyGeneratedFile>
 where
-    F: FnMut(u32, u32, &str) + Send,
+    F: FnMut(u32, u32, &str, Option<String>) + Send,
 {
+    if *cancel_rx.borrow() {
+        return Err(JobCanceledError.into());
+    }
     let total = spec.steps.max(4);
-    on_step(0, total, "Encoding prompt & reference context (mock mode)…");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    on_step(0, total, "Preparing prompt & references…", None);
+    tokio::select! {
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                return Err(JobCanceledError.into());
+            }
+        }
+        _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+    }
 
     for step in 1..=total {
+        if *cancel_rx.borrow() {
+            return Err(JobCanceledError.into());
+        }
+        // Progressive preview resolution grows from coarse 96x54 at step 1 to crisp 320x180
+        let pw = 96 + ((step * 224) / total);
+        let ph = 54 + ((step * 126) / total);
+        let preview_url = synthesize_preview_jpeg_data_url(
+            pw,
+            ph,
+            spec.seed,
+            spec.uploaded_images.len(),
+            &spec.prompt,
+        );
         on_step(
             step,
             total,
-            &format!("Sampling {} step {step}/{total}…", spec.kind.label()),
+            &format!("Rendering step {step} of {total}…"),
+            preview_url,
         );
-        tokio::time::sleep(Duration::from_millis(95)).await;
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(JobCanceledError.into());
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(95)) => {}
+        }
     }
 
-    on_step(total, total, "Decoding output media…");
+    on_step(total, total, "Decoding output media…", None);
 
     if spec.kind.is_video() {
         let mp4_bytes = synthesize_test_mp4(spec.seed).await?;
@@ -168,6 +204,28 @@ fn synthesize_scenic_png(w: u32, h: u32, seed: u64, refs: usize, prompt: &str) -
     img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
         .context("failed encoding mock PNG")?;
     Ok(buf)
+}
+
+fn synthesize_preview_jpeg_data_url(
+    w: u32,
+    h: u32,
+    seed: u64,
+    refs: usize,
+    prompt: &str,
+) -> Option<String> {
+    let png = synthesize_scenic_png(w.max(96), h.max(54), seed, refs, prompt).ok()?;
+    let decoded = image::load_from_memory(&png).ok()?;
+    let mut jpg = Vec::new();
+    decoded
+        .to_rgb8()
+        .write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
+        .ok()?;
+    // Reuse ComfyUI binary preview frame decoder (`event=1, type=1 JPEG`) so mock exercises the same path
+    let mut frame = Vec::with_capacity(8 + jpg.len());
+    frame.extend_from_slice(&1u32.to_be_bytes());
+    frame.extend_from_slice(&1u32.to_be_bytes());
+    frame.extend_from_slice(&jpg);
+    parse_comfy_binary_preview(&frame)
 }
 
 async fn synthesize_test_mp4(seed: u64) -> Result<Vec<u8>> {
