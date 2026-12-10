@@ -61,7 +61,7 @@ Star your favorite images and video clips and browse, filter (`All / Favorites /
 - **`media-swap` GPU Lifecycle Orchestrator (Built for 64+ GB Unified Memory)**:
   - Guarantees **single-stack exclusivity**: unloads (`POST /free`) and stops any previous ComfyUI stack before starting a different one.
   - **Type-locked Docker socket safety**: Scoped at the Rust enum level (`StackKind`) to inspect, start, stop, or recreate **only** `comfyui-moss-image`, `comfyui-minimax-image`, and `comfyui-minimax` — incapable of touching any other container on your server.
-  - **NFS-optimized & prune-resilient**: Recreates pruned GPU containers automatically with `--disable-mmap --preview-method auto` (preventing `safetensors` `mmap` page-cache thrashing over NFS inside 32 GB container cgroups).
+  - **Prune-resilient**: Recreates pruned GPU containers automatically with `--preview-method auto` for live step-by-step WebSocket thumbnails while preserving `safetensors` `mmap` memory safety under `32 GiB` container cgroups.
   - **Idle TTL Auto-Unload**: Automatically stops the active GPU container after `IDLE_TTL_SECS` (default 30 minutes) of inactivity so unified VRAM returns to baseline.
 - **Tiny, Fast Rust Binary**: Built on `tokio-rs/topcoat` (`0.12.1`) with compile-time Tailwind CSS, bundled `rusqlite` SQLite persistence, and zero Node.js or client WASM runtime (~18 MB release binary + ~108 KB hashed static assets, <30 MB RAM idle).
 

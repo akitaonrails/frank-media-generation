@@ -283,8 +283,7 @@ impl DockerController {
                 "8188",
                 "--enable-cors-header",
                 "--preview-method",
-                "auto",
-                "--disable-mmap"
+                "auto"
             ],
             "Env": env_list,
             "Labels": labels,
