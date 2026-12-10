@@ -150,6 +150,7 @@ pub struct MediaOrchestrator {
     pending_queue: Mutex<VecDeque<QueuedJob>>,
     queue_notify: Notify,
     gpu_tx: watch::Sender<GpuStatusSnapshot>,
+    _gpu_rx: watch::Receiver<GpuStatusSnapshot>,
     jobs: RwLock<HashMap<String, watch::Sender<JobSnapshot>>>,
     cancel_tokens: RwLock<HashMap<String, watch::Sender<bool>>>,
 }
@@ -171,7 +172,7 @@ impl MediaOrchestrator {
             vram: initial_vram,
             queued_jobs: Vec::new(),
         };
-        let (gpu_tx, _) = watch::channel(initial_gpu);
+        let (gpu_tx, _gpu_rx) = watch::channel(initial_gpu);
 
         let orch = Arc::new(Self {
             cfg,
@@ -188,6 +189,7 @@ impl MediaOrchestrator {
             pending_queue: Mutex::new(VecDeque::new()),
             queue_notify: Notify::new(),
             gpu_tx,
+            _gpu_rx,
             jobs: RwLock::new(HashMap::new()),
             cancel_tokens: RwLock::new(HashMap::new()),
         });
@@ -1057,7 +1059,7 @@ impl MediaOrchestrator {
             queued_jobs,
         };
         drop(st);
-        let _ = self.gpu_tx.send(snap);
+        self.gpu_tx.send_modify(|cur| *cur = snap);
     }
 
     fn docker_sock_display(&self) -> String {
