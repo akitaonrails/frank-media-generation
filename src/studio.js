@@ -1,6 +1,7 @@
 (() => {
   const MAX_REFS = 16;
   const refs = [];
+  let audioRef = null; // { id, url, name }
   let videoPairMode = "start_end"; // "start_end" | "characters"
   let prePolishPrompt = null;
 
@@ -21,6 +22,10 @@
     if (guideInput) {
       guideInput.value = refs[0]?.highlightGuideId || "";
     }
+    const audioInput = qs("#audio-id-input");
+    if (audioInput) {
+      audioInput.value = audioRef?.id || "";
+    }
     const countBadge = qs("#ref-count-badge");
     if (countBadge) {
       if (refs.length > 0) {
@@ -36,7 +41,7 @@
   function renderRefTray() {
     const tray = qs("#ref-tray");
     if (!tray) return;
-    if (refs.length === 0) {
+    if (refs.length === 0 && !audioRef) {
       tray.innerHTML = "";
       tray.classList.add("hidden");
       return;
@@ -102,7 +107,21 @@
          </div>`
       : "";
 
-    tray.innerHTML = chipsHtml + pairToggleHtml;
+    const audioChipHtml = audioRef
+      ? `<div class="group relative flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/35 p-1.5 pr-2.5 shadow-sm">
+           <div class="flex h-11 w-11 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-base text-emerald-300">♫</div>
+           <div class="flex flex-col items-start text-xs leading-tight">
+             <div class="font-semibold text-emerald-300">Audio Guide</div>
+             <div class="max-w-[120px] truncate text-[11px] text-zinc-300">${escapeHtml(audioRef.name || "audio.mp3")}</div>
+           </div>
+           <button type="button" data-action="clear-audio-ref" aria-label="Remove audio guide"
+             class="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800 text-zinc-400 hover:bg-red-500/20 hover:text-red-300 transition">
+             ×
+           </button>
+         </div>`
+      : "";
+
+    tray.innerHTML = chipsHtml + pairToggleHtml + audioChipHtml;
   }
 
   function escapeHtml(s) {
@@ -143,25 +162,34 @@
       : "text-xs text-amber-300 px-1";
   }
 
-  async function uploadFiles(fileList) {
-    const files = Array.from(fileList || []).filter((f) =>
-      f.type.startsWith("image/")
+  function isAudioFile(f) {
+    return (
+      (f.type && f.type.startsWith("audio/")) ||
+      /\.(mp3|wav|ogg|m4a|flac)$/i.test(f.name || "")
     );
-    if (files.length === 0) return;
+  }
 
-    const remaining = MAX_REFS - refs.length;
-    if (remaining <= 0) {
+  async function uploadFiles(fileList) {
+    const all = Array.from(fileList || []);
+    const imgFiles = all.filter((f) => f.type && f.type.startsWith("image/"));
+    const audFiles = all.filter((f) => !f.type?.startsWith("image/") && isAudioFile(f));
+    if (imgFiles.length === 0 && audFiles.length === 0) return;
+
+    const remaining = Math.max(0, MAX_REFS - refs.length);
+    if (imgFiles.length > 0 && remaining <= 0 && audFiles.length === 0) {
       showStatus(`Already have ${MAX_REFS} reference images attached.`, true);
       return;
     }
 
-    const slice = files.slice(0, remaining);
+    const slice = [...imgFiles.slice(0, remaining), ...audFiles.slice(0, 1)];
+    if (slice.length === 0) return;
+
     const fd = new FormData();
     for (const f of slice) {
       fd.append("files", f, f.name || "pasted.png");
     }
 
-    showStatus(`Uploading ${slice.length} reference image(s)…`);
+    showStatus(`Uploading ${slice.length} attachment(s)…`);
     try {
       const resp = await fetch("/api/upload", {
         method: "POST",
@@ -172,12 +200,26 @@
         throw new Error(txt || `HTTP ${resp.status}`);
       }
       const data = await resp.json();
+      let attachedAudio = false;
       for (const asset of data.assets || []) {
-        addRefItem({
-          id: asset.id,
-          url: asset.url,
-          name: asset.original_name,
-        });
+        if (asset.kind === "upload_audio") {
+          audioRef = {
+            id: asset.id,
+            url: asset.url,
+            name: asset.original_name,
+          };
+          attachedAudio = true;
+        } else {
+          addRefItem({
+            id: asset.id,
+            url: asset.url,
+            name: asset.original_name,
+          });
+        }
+      }
+      if (attachedAudio) {
+        setMode("video");
+        syncHiddenRefInput();
       }
       showStatus("");
       qs("#prompt-input")?.focus();
@@ -458,7 +500,7 @@
       form.addEventListener("submit", (e) => {
         const val = (promptInput?.value || "").trim();
         const mode = qs("#mode-input")?.value || "auto";
-        if (!val && !(mode === "video" && refs.length > 0)) {
+        if (!val && !(mode === "video" && refs.length > 0) && !audioRef) {
           e.preventDefault();
           promptInput?.focus();
           return;
@@ -570,6 +612,12 @@
 
       const action = target.getAttribute("data-action");
       if (!action) return;
+
+      if (action === "clear-audio-ref") {
+        audioRef = null;
+        syncHiddenRefInput();
+        return;
+      }
 
       if (action === "toggle-star") {
         const assetId = target.getAttribute("data-asset-id");

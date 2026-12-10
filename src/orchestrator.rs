@@ -89,6 +89,7 @@ pub struct SubmitGenerationRequest {
     pub duration_secs: Option<f64>,
     pub reference_asset_ids: Vec<String>,
     pub highlight_guide_asset_id: Option<String>,
+    pub audio_guide_asset_id: Option<String>,
     pub explicit_seed: Option<u64>,
     pub video_pair_mode: VideoPairMode,
 }
@@ -232,13 +233,23 @@ impl MediaOrchestrator {
         req: SubmitGenerationRequest,
     ) -> Result<(String, String)> {
         let job_id = Uuid::new_v4().to_string();
+        let has_audio_guide = req
+            .audio_guide_asset_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let mut turn_ref_ids = req.reference_asset_ids.clone();
+        if let Some(ref aid) = req.audio_guide_asset_id
+            && !aid.trim().is_empty()
+        {
+            turn_ref_ids.push(aid.trim().to_string());
+        }
         let turn = NewGenerationTurn {
             thread_id: req.thread_id.clone(),
             prompt: req.prompt.clone(),
             mode_requested: req.mode.as_str().to_string(),
             aspect_requested: req.aspect.as_str().to_string(),
             duration_secs: req.duration_secs,
-            reference_asset_ids: req.reference_asset_ids.clone(),
+            reference_asset_ids: turn_ref_ids,
             job_id: job_id.clone(),
         };
 
@@ -251,9 +262,14 @@ impl MediaOrchestrator {
             req.mode,
             !req.reference_asset_ids.is_empty(),
             latest_thread_image.is_some(),
+            has_audio_guide,
         );
         let prompt_preview = if req.prompt.trim().is_empty() {
-            "Animate reference frame".to_string()
+            if has_audio_guide {
+                "Animate with audio guide".to_string()
+            } else {
+                "Animate reference frame".to_string()
+            }
         } else {
             let s: String = req.prompt.trim().chars().take(48).collect();
             if req.prompt.trim().chars().count() > 48 {
@@ -523,6 +539,13 @@ impl MediaOrchestrator {
             Some(gid) if !gid.trim().is_empty() => self.db.get_asset(gid.trim())?,
             _ => None,
         };
+        let audio_guide_ref = match req.audio_guide_asset_id.as_deref() {
+            Some(aid) if !aid.trim().is_empty() => self
+                .db
+                .get_asset(aid.trim())?
+                .filter(|asset| asset.is_audio()),
+            _ => None,
+        };
         let plan = self
             .director
             .plan(
@@ -534,6 +557,7 @@ impl MediaOrchestrator {
                     requested_duration_secs: req.duration_secs,
                     explicit_refs,
                     highlight_guide_ref,
+                    audio_guide_ref,
                     latest_thread_image,
                     explicit_seed: req.explicit_seed,
                     video_pair_mode: req.video_pair_mode,
@@ -582,6 +606,10 @@ impl MediaOrchestrator {
                 seed: plan.seed,
                 steps: plan.steps,
                 uploaded_images: mock_uploads,
+                uploaded_audio: plan
+                    .audio_guide_ref
+                    .as_ref()
+                    .map(|a| a.original_name.clone()),
                 video_frames: plan.video_frames,
                 filename_prefix: format!("frank_{}", &job_id[..8]),
             };
@@ -639,6 +667,32 @@ impl MediaOrchestrator {
                 }
             }
 
+            let uploaded_audio = if let Some(ref aud_asset) = plan.audio_guide_ref {
+                job_tx.send_modify(|s| {
+                    s.phase = JobPhase::UploadingRefs;
+                    s.detail = format!(
+                        "Uploading reference audio ({}) to {}…",
+                        aud_asset.original_name,
+                        target_stack.display_name()
+                    );
+                    s.percent = s.percent.max(23);
+                });
+                let disk_path = self.cfg.media_dir.join(&aud_asset.rel_path);
+                let ext = PathBuf::from(&aud_asset.rel_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("mp3")
+                    .to_string();
+                let upload_name = format!("frank_aud_{}.{ext}", &aud_asset.sha256[..12]);
+                let remote_name = self
+                    .comfy
+                    .upload_image(base_url, &disk_path, &upload_name)
+                    .await?;
+                Some(remote_name)
+            } else {
+                None
+            };
+
             let spec = WorkflowSpec {
                 kind: plan.workflow,
                 prompt: plan.final_prompt.clone(),
@@ -648,6 +702,7 @@ impl MediaOrchestrator {
                 seed: plan.seed,
                 steps: plan.steps,
                 uploaded_images: uploaded_filenames,
+                uploaded_audio,
                 video_frames: plan.video_frames,
                 filename_prefix: format!("frank_{}", &job_id[..8]),
             };
@@ -1123,6 +1178,7 @@ mod tests {
                 duration_secs: None,
                 reference_asset_ids: vec![],
                 highlight_guide_asset_id: None,
+                audio_guide_asset_id: None,
                 explicit_seed: Some(1),
                 video_pair_mode: VideoPairMode::Auto,
             })
@@ -1138,6 +1194,7 @@ mod tests {
                 duration_secs: None,
                 reference_asset_ids: vec![],
                 highlight_guide_asset_id: None,
+                audio_guide_asset_id: None,
                 explicit_seed: Some(2),
                 video_pair_mode: VideoPairMode::Auto,
             })

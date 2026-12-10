@@ -139,10 +139,21 @@ impl ComfyClient {
             .await
             .with_context(|| format!("failed reading ref image {}", file_path.display()))?;
 
-        let mime = if upload_filename.ends_with(".webp") {
+        let lower_name = upload_filename.to_ascii_lowercase();
+        let mime = if lower_name.ends_with(".webp") {
             "image/webp"
-        } else if upload_filename.ends_with(".jpg") || upload_filename.ends_with(".jpeg") {
+        } else if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
             "image/jpeg"
+        } else if lower_name.ends_with(".mp3") {
+            "audio/mpeg"
+        } else if lower_name.ends_with(".wav") {
+            "audio/wav"
+        } else if lower_name.ends_with(".ogg") {
+            "audio/ogg"
+        } else if lower_name.ends_with(".m4a") {
+            "audio/mp4"
+        } else if lower_name.ends_with(".flac") {
+            "audio/flac"
         } else {
             "image/png"
         };
@@ -537,6 +548,10 @@ fn describe_node_stage(class_type: Option<&str>, node_id: &str) -> (ComfyStageKi
             ComfyStageKind::LoadingOrEncoding,
             "Preparing reference image(s)…",
         ),
+        Some("LoadAudio" | "MiniMaxH3AddGuide") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Anchoring song & lip-sync audio guide on GPU…",
+        ),
         Some("DepthAnythingV2Preprocessor" | "MOSSImageControl") => (
             ComfyStageKind::LoadingOrEncoding,
             "Extracting depth structure control map…",
@@ -582,6 +597,10 @@ fn describe_node_stage(class_type: Option<&str>, node_id: &str) -> (ComfyStageKi
             "10" => (
                 ComfyStageKind::LoadingOrEncoding,
                 "Encoding prompt & visual references on GPU…",
+            ),
+            "11" | "120" => (
+                ComfyStageKind::LoadingOrEncoding,
+                "Anchoring song & lip-sync audio guide on GPU…",
             ),
             "16" => (
                 ComfyStageKind::LoadingOrEncoding,
@@ -827,6 +846,7 @@ mod tests {
             seed: 42,
             steps: 10,
             uploaded_images: vec!["ref0.png".to_string()],
+            uploaded_audio: None,
             video_frames: 124,
             filename_prefix: "frank_test".to_string(),
         };

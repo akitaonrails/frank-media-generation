@@ -619,14 +619,28 @@ async fn starter_card(
 
 #[component]
 async fn user_turn_bubble(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
+    let visual_refs: Vec<MediaAsset> = msg
+        .reference_assets
+        .iter()
+        .filter(|a| !a.is_audio())
+        .cloned()
+        .collect();
+    let audio_refs: Vec<MediaAsset> = msg
+        .reference_assets
+        .iter()
+        .filter(|a| a.is_audio())
+        .cloned()
+        .collect();
+    let has_any_refs = !visual_refs.is_empty() || !audio_refs.is_empty();
+
     Ok(view! {
         <div class="flex justify-end">
             <div
                 class="max-w-2xl rounded-2xl rounded-tr-sm border border-white/10 bg-zinc-800/80 px-4 py-3 shadow-md"
             >
-                if !msg.reference_assets.is_empty() {
-                    <div class="mb-2.5 flex flex-wrap gap-2">
-                        for (idx, asset) in msg.reference_assets.iter().enumerate() {
+                if has_any_refs {
+                    <div class="mb-2.5 flex flex-wrap items-center gap-2">
+                        for (idx, asset) in visual_refs.iter().enumerate() {
                             <a
                                 href=(asset.public_url())
                                 target="_blank"
@@ -644,6 +658,19 @@ async fn user_turn_bubble(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                                     "<Picture "
                                     (idx + 1)
                                     ">"
+                                </span>
+                            </a>
+                        }
+                        for aud in audio_refs {
+                            <a
+                                href=(aud.public_url())
+                                target="_blank"
+                                rel="noopener"
+                                class="inline-flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200 hover:border-emerald-400/50 hover:bg-emerald-950/60 transition"
+                            >
+                                icon(data: icons::MUSIC, size: 15)
+                                <span class="max-w-[160px] truncate font-medium">
+                                    (aud.original_name.as_str())
                                 </span>
                             </a>
                         }
@@ -1113,6 +1140,7 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         name="highlight_guide_id"
                         value=""
                     >
+                    <input type="hidden" id="audio-id-input" name="audio_id" value="">
                     <input
                         type="hidden"
                         id="video-pair-input"
@@ -1120,7 +1148,7 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         value="start_end"
                     >
 
-                    // Uploaded / Selected Reference Tray (1..16 images)
+                    // Uploaded / Selected Reference Tray (1..16 images + optional audio guide)
                     <div id="ref-tray" class="hidden flex flex-wrap gap-2 pb-1"></div>
                     <div id="upload-status" class="hidden"></div>
 
@@ -1131,14 +1159,14 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         <input
                             id="file-picker"
                             type="file"
-                            accept="image/png,image/jpeg,image/webp"
+                            accept="image/png,image/jpeg,image/webp,audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/flac,.mp3,.wav,.ogg,.m4a,.flac"
                             multiple=(true)
                             class="hidden"
                         >
                         <button
                             type="button"
                             data-picker-trigger="true"
-                            title="Attach 1–16 reference images (or drag & drop / Ctrl+V paste)"
+                            title="Attach reference images or a song/voice clip (or drag & drop / Ctrl+V paste)"
                             class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-800/80 text-zinc-300 hover:border-amber-400/40 hover:text-amber-200 transition"
                         >
                             icon(data: icons::IMAGE_PLUS, size: 18)

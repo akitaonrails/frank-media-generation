@@ -43,6 +43,7 @@ pub async fn health(cx: &Cx) -> Result<Json<HealthResponse>> {
 #[derive(Debug, Serialize)]
 pub struct UploadedAssetDto {
     pub id: String,
+    pub kind: String,
     pub url: String,
     pub original_name: String,
     pub width: u32,
@@ -74,24 +75,30 @@ pub async fn upload_references(cx: &Cx, mut multipart: Multipart) -> Result<Json
             continue;
         }
         if bytes.len() > 40 * 1024 * 1024 {
-            return Err(bad_request("Each reference image must be under 40 MiB").into());
+            return Err(bad_request("Each uploaded file must be under 40 MiB").into());
         }
 
-        // Decode image header to verify valid image and record real pixel dimensions
-        let decoded = image::load_from_memory(&bytes)
-            .map_err(|_| bad_request(format!("Unsupported or corrupted image: {orig_name}")))?;
-        let (width, height) = (decoded.width(), decoded.height());
+        let is_audio = is_audio_upload(&orig_name, &content_type);
+        let (asset_kind, width, height) = if is_audio {
+            ("upload_audio", 0, 0)
+        } else {
+            // Decode image header to verify valid image and record real pixel dimensions
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|_| bad_request(format!("Unsupported or corrupted image: {orig_name}")))?;
+            ("upload", decoded.width(), decoded.height())
+        };
 
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let sha256 = format!("{:x}", hasher.finalize());
 
         // Deduplicate identical uploads by content hash
-        if let Some(existing) = orch.db.find_asset_by_sha256(&sha256, "upload").tc()? {
+        if let Some(existing) = orch.db.find_asset_by_sha256(&sha256, asset_kind).tc()? {
             let abs = orch.cfg.media_dir.join(&existing.rel_path);
             if abs.exists() {
                 uploaded.push(UploadedAssetDto {
                     id: existing.id.clone(),
+                    kind: existing.kind.clone(),
                     url: existing.public_url(),
                     original_name: existing.original_name.clone(),
                     width: existing.width,
@@ -101,7 +108,7 @@ pub async fn upload_references(cx: &Cx, mut multipart: Multipart) -> Result<Json
             }
         }
 
-        let (ext, mime) = detect_ext_and_mime(&orig_name, &content_type);
+        let (ext, mime) = detect_ext_and_mime(&orig_name, &content_type, is_audio);
         let asset_id = Uuid::new_v4().to_string();
         let filename = format!("{asset_id}.{ext}");
         let rel_path = format!("uploads/{filename}");
@@ -111,7 +118,7 @@ pub async fn upload_references(cx: &Cx, mut multipart: Multipart) -> Result<Json
 
         let asset = MediaAsset {
             id: asset_id.clone(),
-            kind: "upload".to_string(),
+            kind: asset_kind.to_string(),
             rel_path,
             mime_type: mime.to_string(),
             original_name: sanitize_filename(&orig_name),
@@ -127,6 +134,7 @@ pub async fn upload_references(cx: &Cx, mut multipart: Multipart) -> Result<Json
 
         uploaded.push(UploadedAssetDto {
             id: asset.id.clone(),
+            kind: asset.kind.clone(),
             url: asset.public_url(),
             original_name: asset.original_name.clone(),
             width,
@@ -157,6 +165,8 @@ pub struct GenerateForm {
     #[serde(default)]
     pub highlight_guide_id: String,
     #[serde(default)]
+    pub audio_id: String,
+    #[serde(default)]
     pub seed: String,
     #[serde(default)]
     pub video_pair: String,
@@ -186,7 +196,19 @@ pub async fn generate_turn(cx: &Cx, Form(form): Form<GenerateForm>) -> Result<Se
         .map(str::to_string)
         .collect();
 
-    if form.prompt.trim().is_empty() && !(mode == RequestedMode::Video && !ref_ids.is_empty()) {
+    let audio_guide_asset_id = {
+        let trimmed = form.audio_id.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    if form.prompt.trim().is_empty()
+        && !(mode == RequestedMode::Video && !ref_ids.is_empty())
+        && audio_guide_asset_id.is_none()
+    {
         return Ok(see_other(format!("/?thread={thread_id}")));
     }
 
@@ -211,6 +233,7 @@ pub async fn generate_turn(cx: &Cx, Form(form): Form<GenerateForm>) -> Result<Se
             duration_secs,
             reference_asset_ids: ref_ids,
             highlight_guide_asset_id,
+            audio_guide_asset_id,
             explicit_seed,
             video_pair_mode,
         })
@@ -353,15 +376,45 @@ pub async fn toggle_star_route(
     Ok(Json(ToggleStarResponse { ok: true, starred }))
 }
 
-fn detect_ext_and_mime<'a>(filename: &str, content_type: &str) -> (&'a str, &'a str) {
+fn is_audio_upload(filename: &str, content_type: &str) -> bool {
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower.starts_with("audio/") {
+        return true;
+    }
     let ext_lower = Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext_lower == "webp" || content_type.contains("webp") {
+    matches!(ext_lower.as_str(), "mp3" | "wav" | "ogg" | "m4a" | "flac")
+}
+
+fn detect_ext_and_mime<'a>(
+    filename: &str,
+    content_type: &str,
+    is_audio: bool,
+) -> (&'a str, &'a str) {
+    let ext_lower = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ct_lower = content_type.to_ascii_lowercase();
+    if is_audio {
+        if ext_lower == "wav" || ct_lower.contains("wav") {
+            ("wav", "audio/wav")
+        } else if ext_lower == "ogg" || ct_lower.contains("ogg") {
+            ("ogg", "audio/ogg")
+        } else if ext_lower == "m4a" || ct_lower.contains("mp4") || ct_lower.contains("m4a") {
+            ("m4a", "audio/mp4")
+        } else if ext_lower == "flac" || ct_lower.contains("flac") {
+            ("flac", "audio/flac")
+        } else {
+            ("mp3", "audio/mpeg")
+        }
+    } else if ext_lower == "webp" || ct_lower.contains("webp") {
         ("webp", "image/webp")
-    } else if ext_lower == "jpg" || ext_lower == "jpeg" || content_type.contains("jpeg") {
+    } else if ext_lower == "jpg" || ext_lower == "jpeg" || ct_lower.contains("jpeg") {
         ("jpg", "image/jpeg")
     } else {
         ("png", "image/png")

@@ -81,6 +81,10 @@ impl MediaAsset {
     pub fn is_video(&self) -> bool {
         self.kind == "generated_video" || self.mime_type.starts_with("video/")
     }
+
+    pub fn is_audio(&self) -> bool {
+        self.kind == "upload_audio" || self.mime_type.starts_with("audio/")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

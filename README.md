@@ -50,7 +50,7 @@ Star your favorite images and video clips and browse, filter (`All / Favorites /
   - **Warm-stack queue affinity** runs queued jobs targeting the already-loaded 50 GB GPU stack first so unified VRAM isn't thrashed over NFS, and uses an **activity-aware timeout** that resets whenever steps progress or AMD GPU utilization is active.
 - **Pinpoint `Mark area` Highlighter & Video Storytelling**:
   - Paint a quick highlight over any object on `<Picture 1>` via **Mark area** — passes both the clean original and highlighted region guide to `Qwen3-VL-32B` without manual alpha masks or duplicate chips.
-  - **Extend +5s** on any generated video captures the final frame automatically to continue the scene, and attaching 2 frames in `Video` mode enables 1-click **Start Frame → End Frame** transitions (`⇄` Swap or `Characters` cast mode).
+  - **Extend +5s** on any generated video captures the final frame automatically to continue the scene, attaching 2 frames in `Video` mode enables 1-click **Start Frame → End Frame** transitions (`⇄` Swap or `Characters` cast mode), and dropping an `.mp3`/`.wav` song or voice clip alongside a portrait anchors **native Audio Guide lip-sync** (`MiniMaxH3AddGuide`).
 - **Cross-Session Media Gallery, Favorites (`★`) & Fast Draft → HD Upgrade**:
   - Switch between **Studio** and **Gallery** (`All / Favorites / Images / Videos` + prompt search), star favorite creations, and click **Upgrade to HD** on 8-step `Fast Draft` (`MOSS`) outputs to refine winners in 2K `MiniMax H3`.
 - **Built-In AI Director**:
@@ -78,7 +78,7 @@ Frank Media Studio pairs with the three isolated ROCm 7.2 / PyTorch 2.9 containe
 | **Fast Turbo (`0` refs)** | `comfyui-moss-image` (`:8188`) | `moss_t2i` | **MOSS Image Ultra** 5B + 8-step DMD2 Turbo LoRA (`comfy-kitchen` INT8 ROCm attention) |
 | **Depth Control (`1` ref)** | `comfyui-moss-image` (`:8188`) | `moss_control` | DepthAnythingV2 + `MOSSImageControl` 8-step structure-preserving generation |
 | **Video + Audio (`0` refs)** | `comfyui-minimax` (`:8190`) | `minimax_video_t2va` | **MiniMax H3 Video+Audio** (24 fps H.264 MP4 + synchronized audio, 8-step Turbo V4 LoRA, `17*k + 5` frame grid) |
-| **Animate Frame (`1–2` frames)** | `comfyui-minimax` (`:8190`) | `minimax_video_fl2va` | First-frame (+ optional ending-frame transition) Image-to-Video+Audio |
+| **Animate Frame (`1–2` frames)** | `comfyui-minimax` (`:8190`) | `minimax_video_fl2va` | First-frame (+ optional ending-frame transition & optional `.mp3`/`.wav` `MiniMaxH3AddGuide` song/voice lip-sync) Image-to-Video+Audio |
 | **Multi-Ref Cast Video (`1–9` refs)** | `comfyui-minimax` (`:8190`) | `minimax_video_ref2va` | Multi-reference character/style-consistent Video+Audio (`MiniMaxH3ReferenceToVideo`) |
 
 ---

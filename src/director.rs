@@ -107,6 +107,7 @@ pub struct DirectorInput {
     pub requested_duration_secs: Option<f64>,
     pub explicit_refs: Vec<MediaAsset>,
     pub highlight_guide_ref: Option<MediaAsset>,
+    pub audio_guide_ref: Option<MediaAsset>,
     pub latest_thread_image: Option<MediaAsset>,
     pub explicit_seed: Option<u64>,
     pub video_pair_mode: VideoPairMode,
@@ -124,6 +125,7 @@ pub struct DirectorPlan {
     pub video_frames: u32,
     pub duration_secs: Option<f64>,
     pub effective_refs: Vec<MediaAsset>,
+    pub audio_guide_ref: Option<MediaAsset>,
     pub inherited_thread_image: bool,
     pub notes: String,
 }
@@ -153,7 +155,11 @@ impl AiDirector {
         mode: RequestedMode,
         has_explicit_refs: bool,
         has_prev_thread_image: bool,
+        has_audio_guide: bool,
     ) -> StackKind {
+        if has_audio_guide {
+            return StackKind::MinimaxVideo;
+        }
         let lower = raw_prompt.trim().to_ascii_lowercase();
         let wants_video = match mode {
             RequestedMode::Video => true,
@@ -200,19 +206,25 @@ impl AiDirector {
         // 1. Determine whether the user is implicitly editing or animating the latest image in the conversation
         let mut effective_refs = input.explicit_refs.clone();
         let mut inherited_thread_image = false;
+        let has_audio_guide = input.audio_guide_ref.is_some();
 
-        let wants_video = match input.mode {
-            RequestedMode::Video => true,
-            RequestedMode::BestImage | RequestedMode::FastImage | RequestedMode::DepthControl => {
-                false
+        let wants_video = if has_audio_guide {
+            true
+        } else {
+            match input.mode {
+                RequestedMode::Video => true,
+                RequestedMode::BestImage
+                | RequestedMode::FastImage
+                | RequestedMode::DepthControl => false,
+                RequestedMode::Auto => detect_video_intent(&lower),
             }
-            RequestedMode::Auto => detect_video_intent(&lower),
         };
 
         if effective_refs.is_empty()
             && let Some(ref prev_img) = input.latest_thread_image
         {
-            let implicit_followup = (wants_video && detect_animate_previous_intent(&lower))
+            let implicit_followup = (wants_video
+                && (has_audio_guide || detect_animate_previous_intent(&lower)))
                 || (!wants_video && detect_iterative_edit_intent(&lower));
             if implicit_followup {
                 effective_refs.push(prev_img.clone());
@@ -228,7 +240,9 @@ impl AiDirector {
         let ref_count = effective_refs.len();
 
         // 2. Choose the optimal workflow
-        let workflow = if has_highlight_guide && ref_count >= 1 {
+        let workflow = if wants_video {
+            choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
+        } else if has_highlight_guide && ref_count >= 1 {
             WorkflowKind::MinimaxImageEdit
         } else {
             match input.mode {
@@ -264,9 +278,7 @@ impl AiDirector {
                     choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
                 }
                 RequestedMode::Auto => {
-                    if wants_video {
-                        choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
-                    } else if ref_count >= 1 {
+                    if ref_count >= 1 {
                         if ref_count == 1 && detect_depth_structure_intent(&lower) {
                             WorkflowKind::MossControl
                         } else {
@@ -323,7 +335,9 @@ impl AiDirector {
 
         // 5. Build / enrich prompt + normalize `<Picture K>` tags when needed
         let base_prompt = if trimmed.is_empty() {
-            if workflow == WorkflowKind::MinimaxVideoFL2VA {
+            if has_audio_guide {
+                "The person performs and sings expressively in natural lip synchronization with the audio track, subtle head rhythm, and authentic lighting.".to_string()
+            } else if workflow == WorkflowKind::MinimaxVideoFL2VA {
                 "Smooth cinematic camera movement bringing the scene to life with natural ambient sound.".to_string()
             } else {
                 "High-detail cinematic composition, natural lighting.".to_string()
@@ -364,6 +378,9 @@ impl AiDirector {
             ));
         }
         reasons.push(res_note);
+        if has_audio_guide {
+            reasons.push("anchored lip-sync audio guide".to_string());
+        }
         if let Some(d) = duration_secs {
             reasons.push(format!("{video_frames} frames ({d:.1}s @ 24fps + audio)"));
         }
@@ -382,6 +399,7 @@ impl AiDirector {
             video_frames,
             duration_secs,
             effective_refs,
+            audio_guide_ref: input.audio_guide_ref.clone(),
             inherited_thread_image,
             notes: reasons.join(" • "),
         }
@@ -880,6 +898,7 @@ mod tests {
                     requested_duration_secs: None,
                     explicit_refs: vec![],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(42),
                     video_pair_mode: VideoPairMode::Auto,
@@ -901,6 +920,7 @@ mod tests {
                     requested_duration_secs: None,
                     explicit_refs: vec![],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: Some(prev.clone()),
                     explicit_seed: Some(43),
                     video_pair_mode: VideoPairMode::Auto,
@@ -925,6 +945,7 @@ mod tests {
                     requested_duration_secs: None,
                     explicit_refs: vec![],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: Some(prev),
                     explicit_seed: Some(44),
                     video_pair_mode: VideoPairMode::Auto,
@@ -947,6 +968,7 @@ mod tests {
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(440),
                     video_pair_mode: VideoPairMode::Auto,
@@ -966,6 +988,7 @@ mod tests {
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("a"), dummy_asset("b")],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(45),
                     video_pair_mode: VideoPairMode::Auto,
@@ -989,6 +1012,7 @@ mod tests {
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("start"), dummy_asset("end")],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(46),
                     video_pair_mode: VideoPairMode::StartEnd,
@@ -1008,6 +1032,7 @@ mod tests {
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("char1"), dummy_asset("char2")],
                     highlight_guide_ref: None,
+                    audio_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(47),
                     video_pair_mode: VideoPairMode::Characters,
@@ -1027,6 +1052,7 @@ mod tests {
                     requested_duration_secs: None,
                     explicit_refs: vec![dummy_asset("clean_photo")],
                     highlight_guide_ref: Some(dummy_asset("highlighted_guide")),
+                    audio_guide_ref: None,
                     latest_thread_image: None,
                     explicit_seed: Some(48),
                     video_pair_mode: VideoPairMode::Auto,
@@ -1042,6 +1068,37 @@ mod tests {
                 .final_prompt
                 .contains("coral-red highlighted region")
         );
+
+        // 7. Attached audio song guide in Auto mode routes straight to MinimaxVideoFL2VA lip-sync!
+        let mut song_asset = dummy_asset("tiktok_song");
+        song_asset.kind = "upload_audio".into();
+        song_asset.mime_type = "audio/mpeg".into();
+        song_asset.original_name = "song.mp3".into();
+        let mut portrait_asset = dummy_asset("portrait");
+        portrait_asset.width = 960;
+        portrait_asset.height = 1280;
+
+        let p7_sing = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "Sing this song expressively towards the camera".into(),
+                    mode: RequestedMode::Auto,
+                    aspect: AspectPreset::Auto,
+                    requested_duration_secs: Some(5.0),
+                    explicit_refs: vec![portrait_asset],
+                    highlight_guide_ref: None,
+                    audio_guide_ref: Some(song_asset),
+                    latest_thread_image: None,
+                    explicit_seed: Some(49),
+                    video_pair_mode: VideoPairMode::Auto,
+                },
+            )
+            .await;
+        assert_eq!(p7_sing.workflow, WorkflowKind::MinimaxVideoFL2VA);
+        assert_eq!((p7_sing.width, p7_sing.height), (544, 960));
+        assert!(p7_sing.audio_guide_ref.is_some());
+        assert!(p7_sing.notes.contains("anchored lip-sync audio guide"));
     }
 
     #[test]

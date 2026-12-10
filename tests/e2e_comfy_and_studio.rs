@@ -146,10 +146,12 @@ async fn spawn_fake_comfy_server() -> (String, Arc<Mutex<MockComfyState>>) {
                         ("200 OK", "application/json", b"{}".to_vec())
                     }
                     ("POST", "/upload/image") => {
+                        let is_mp3 = String::from_utf8_lossy(&body_bytes).contains(".mp3");
                         let idx = {
                             let mut guard = st.lock().unwrap();
                             let idx = guard.uploaded_files.len() + 1;
-                            let name = format!("comfy_uploaded_{idx}.png");
+                            let ext = if is_mp3 { "mp3" } else { "png" };
+                            let name = format!("comfy_uploaded_{idx}.{ext}");
                             guard.uploaded_files.push(name.clone());
                             name
                         };
@@ -345,8 +347,9 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             mode: RequestedMode::Auto,
             aspect: AspectPreset::Auto,
             duration_secs: None,
-            reference_asset_ids: vec![ref1_id, ref2_id],
+            reference_asset_ids: vec![ref1_id.clone(), ref2_id],
             highlight_guide_asset_id: None,
+            audio_guide_asset_id: None,
             explicit_seed: Some(12345),
             video_pair_mode: VideoPairMode::Auto,
         })
@@ -390,6 +393,7 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             duration_secs: Some(5.0),
             reference_asset_ids: vec![],
             highlight_guide_asset_id: None,
+            audio_guide_asset_id: None,
             explicit_seed: Some(54321),
             video_pair_mode: VideoPairMode::Auto,
         })
@@ -444,11 +448,58 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
     assert!(gallery_html.contains("Media Gallery"));
     assert!(gallery_html.contains("Animate this with slow camera push"));
 
-    // Verify ComfyUI received 2 prompts (1st: MiniMaxH3ImageConditioning with 2 autogrow refs; 2nd: MiniMaxH3ImageToVideo FL2VA)
+    // 6. Upload an MP3 song clip via `/api/upload` and animate `ref1_id` singing along (lip-sync audio guide)!
+    let audio_form = reqwest::multipart::Form::new().part(
+        "files",
+        reqwest::multipart::Part::bytes(
+            b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64".to_vec(),
+        )
+        .file_name("vocal_hook.mp3")
+        .mime_str("audio/mpeg")
+        .unwrap(),
+    );
+    let audio_upload_json: Value = client
+        .post(format!("{base}/api/upload"))
+        .multipart(audio_form)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let audio_dto = &audio_upload_json["assets"].as_array().unwrap()[0];
+    assert_eq!(audio_dto["kind"], "upload_audio");
+    let song_id = audio_dto["id"].as_str().unwrap().to_string();
+
+    let (sing_job_id, _) = orch
+        .enqueue_generation(SubmitGenerationRequest {
+            thread_id: thread.id.clone(),
+            prompt: "The person sings expressively along to the song.".into(),
+            mode: RequestedMode::Auto,
+            aspect: AspectPreset::Portrait9x16,
+            duration_secs: Some(5.0),
+            reference_asset_ids: vec![ref1_id],
+            highlight_guide_asset_id: None,
+            audio_guide_asset_id: Some(song_id),
+            explicit_seed: Some(98765),
+            video_pair_mode: VideoPairMode::Auto,
+        })
+        .await
+        .unwrap();
+
+    let mut srx = orch.subscribe_job(&sing_job_id).unwrap();
+    while !srx.borrow_and_update().phase.is_terminal() {
+        srx.changed().await.unwrap();
+    }
+    assert_eq!(srx.borrow().phase, JobPhase::Completed);
+
+    // Verify ComfyUI received 3 prompts (1st: 2-ref Image Edit; 2nd: FL2VA video; 3rd: FL2VA + MiniMaxH3AddGuide lip-sync)
     // AND received `/free` when switching from minimax-image stack to minimax video stack!
     {
         let st = comfy_state.lock().unwrap();
-        assert_eq!(st.submitted_prompts.len(), 2);
+        assert_eq!(st.submitted_prompts.len(), 3);
         assert!(
             st.free_calls >= 1,
             "expected POST /free when switching stacks"
@@ -461,10 +512,26 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
         let has_fl2va = st.submitted_prompts.values().any(|g| {
             g["10"]["class_type"] == "MiniMaxH3ImageToVideo"
                 && g["10"]["inputs"].get("first_frame").is_some()
+                && g.get("11").is_none()
                 && g["90"]["class_type"] == "VHS_VideoCombine"
+        });
+        let has_lipsync_fl2va = st.submitted_prompts.values().any(|g| {
+            g["10"]["class_type"] == "MiniMaxH3ImageToVideo"
+                && g["11"]["class_type"] == "MiniMaxH3AddGuide"
+                && g["120"]["class_type"] == "LoadAudio"
+                && g["120"]["inputs"]["audio"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(".mp3"))
+                && g["21"]["inputs"]["conditioning"] == json!(["11", 0])
+                && g["90"]["inputs"]["audio"] == json!(["120", 0])
+                && g.get("26").is_none()
         });
         assert!(has_2ref_edit, "missing 2-ref edit graph");
         assert!(has_fl2va, "missing fl2va video graph");
+        assert!(
+            has_lipsync_fl2va,
+            "missing lip-sync MiniMaxH3AddGuide graph"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);

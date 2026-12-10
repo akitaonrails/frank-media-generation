@@ -214,6 +214,8 @@ pub struct WorkflowSpec {
     pub steps: u32,
     /// Uploaded filenames returned by ComfyUI `POST /upload/image`.
     pub uploaded_images: Vec<String>,
+    /// Optional uploaded reference song / voice audio filename for MiniMax H3 lip-sync (`LoadAudio` + `MiniMaxH3AddGuide`).
+    pub uploaded_audio: Option<String>,
     /// Video frame count (`17*k + 5`), ignored for still-image workflows.
     pub video_frames: u32,
     pub filename_prefix: String,
@@ -411,8 +413,49 @@ pub fn build_api_prompt(spec: &WorkflowSpec) -> Result<Value> {
         }
     }
 
+    if spec.kind.is_video()
+        && let Some(ref audio_filename) = spec.uploaded_audio
+    {
+        wire_minimax_audio_guide(&mut graph, audio_filename)?;
+    }
+
     ensure_no_cuda_only_nodes(&graph)?;
     Ok(graph)
+}
+
+fn wire_minimax_audio_guide(graph: &mut Value, audio_filename: &str) -> Result<()> {
+    {
+        let Some(obj) = graph.as_object_mut() else {
+            bail!("workflow root is not an object");
+        };
+        obj.insert(
+            "120".to_string(),
+            json!({
+                "class_type": "LoadAudio",
+                "inputs": {
+                    "audio": audio_filename
+                }
+            }),
+        );
+        obj.insert(
+            "11".to_string(),
+            json!({
+                "class_type": "MiniMaxH3AddGuide",
+                "inputs": {
+                    "positive": ["10", 0],
+                    "latent": ["10", 1],
+                    "audio_vae": ["6", 0],
+                    "audio": ["120", 0],
+                    "frame_idx": 0
+                }
+            }),
+        );
+        // Mux the original crisp reference audio directly onto the output MP4 instead of decoding AudioVAE latents
+        obj.remove("26");
+    }
+    set_input(graph, "21", "conditioning", json!(["11", 0]))?;
+    set_input(graph, "90", "audio", json!(["120", 0]))?;
+    Ok(())
 }
 
 fn validate_minimax_frame_grid(length: u32) -> Result<()> {
@@ -536,6 +579,7 @@ mod tests {
             seed: 777,
             steps: 10,
             uploaded_images: files,
+            uploaded_audio: None,
             video_frames: 0,
             filename_prefix: "test_edit".to_string(),
         };
@@ -579,6 +623,7 @@ mod tests {
             seed: 99,
             steps: 8,
             uploaded_images: vec!["start.png".into()],
+            uploaded_audio: None,
             video_frames: 124,
             filename_prefix: "fl1".into(),
         };
@@ -609,6 +654,7 @@ mod tests {
                 seed: 1,
                 steps: 8,
                 uploaded_images: vec![],
+                uploaded_audio: None,
                 video_frames: 0,
                 filename_prefix: "m1".into(),
             },
@@ -621,6 +667,7 @@ mod tests {
                 seed: 2,
                 steps: 8,
                 uploaded_images: vec!["depth.png".into()],
+                uploaded_audio: None,
                 video_frames: 0,
                 filename_prefix: "m2".into(),
             },
@@ -633,6 +680,7 @@ mod tests {
                 seed: 3,
                 steps: 10,
                 uploaded_images: vec![],
+                uploaded_audio: None,
                 video_frames: 0,
                 filename_prefix: "m3".into(),
             },
@@ -645,6 +693,7 @@ mod tests {
                 seed: 4,
                 steps: 8,
                 uploaded_images: vec![],
+                uploaded_audio: None,
                 video_frames: 124,
                 filename_prefix: "m4".into(),
             },
@@ -657,6 +706,7 @@ mod tests {
                 seed: 5,
                 steps: 8,
                 uploaded_images: vec!["a.png".into(), "b.png".into()],
+                uploaded_audio: None,
                 video_frames: 90,
                 filename_prefix: "m5".into(),
             },
@@ -670,5 +720,38 @@ mod tests {
                 c.kind
             );
         }
+    }
+
+    #[test]
+    fn video_audio_guide_wires_load_audio_and_minimax_h3_add_guide() {
+        let spec = WorkflowSpec {
+            kind: WorkflowKind::MinimaxVideoFL2VA,
+            prompt: "The person sings expressively along to the song.".into(),
+            negative_prompt: String::new(),
+            width: 544,
+            height: 960,
+            seed: 2026,
+            steps: 8,
+            uploaded_images: vec!["portrait.jpg".into()],
+            uploaded_audio: Some("vocal_clip.mp3".into()),
+            video_frames: 124,
+            filename_prefix: "sing_test".into(),
+        };
+        let g = build_api_prompt(&spec).unwrap();
+        assert_eq!(g["10"]["inputs"]["first_frame"], json!(["100", 0]));
+        assert_eq!(g["120"]["class_type"], "LoadAudio");
+        assert_eq!(g["120"]["inputs"]["audio"], "vocal_clip.mp3");
+        assert_eq!(g["11"]["class_type"], "MiniMaxH3AddGuide");
+        assert_eq!(g["11"]["inputs"]["positive"], json!(["10", 0]));
+        assert_eq!(g["11"]["inputs"]["latent"], json!(["10", 1]));
+        assert_eq!(g["11"]["inputs"]["audio_vae"], json!(["6", 0]));
+        assert_eq!(g["11"]["inputs"]["audio"], json!(["120", 0]));
+        assert_eq!(g["11"]["inputs"]["frame_idx"], 0);
+        assert_eq!(g["21"]["inputs"]["conditioning"], json!(["11", 0]));
+        assert_eq!(g["90"]["inputs"]["audio"], json!(["120", 0]));
+        assert!(
+            g.get("26").is_none(),
+            "VAEDecodeAudio must be pruned when muxing reference audio directly"
+        );
     }
 }
