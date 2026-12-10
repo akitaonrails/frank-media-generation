@@ -10,20 +10,35 @@ If you love the quality of modern open-weight image and video models (**MiniMax 
 
 ## Visual Tour
 
-### 1. Live Step-by-Step Streaming (`Topcoat live!`)
-Every prompt runs in a durable Tokio background queue and streams real-time phases (AI Director routing, container boot & first-run model download logs, reference image uploads, and step-by-step sampler progress) over a single WebSocket per browser tab:
+### 1. Live Step-by-Step Preview Thumbnails & One-Click `Cancel`
+Every prompt runs in a warm-stack-aware Tokio queue and streams real-time phases (clean `curl` first-boot download telemetry, live UMA VRAM loading heartbeats, and step-by-step `taeh3` / `latent2rgb` preview thumbnails) over a single WebSocket per tab — with instant **Cancel** (`POST /interrupt`) if you want to adjust a composition early:
 
-![Live Streaming Generation Progress](docs/screenshots/02-live-progress.png)
+![Live Step-by-Step Preview and One-Click Cancel](docs/screenshots/05-live-preview-and-cancel.png)
 
-### 2. Multi-Turn Conversational & Multi-Reference (`1–16` Images) Editing
-Click **Edit / Iterate** or **+ Add as Ref** on any generated shot — or drag, drop, and `Ctrl+V` paste up to **16 reference images** directly into the composer. Refer to them naturally (`<Picture 1>`, `<Picture 2>`, or shorthands like `@1`, `image 2`), or just write a follow-up instruction like *"now add aurora borealis across the sky"* and let the AI Director bind your previous shot automatically:
+### 2. Fast Draft → `Upgrade to HD` & Composer `Polish` (+ `Undo`)
+Explore compositions rapidly in 8-step **Fast Draft** (`MOSS`), expand short ideas right inside the prompt bar with **Polish** (and instant **Undo** if you prefer your original phrasing), then promote winning drafts to 2K **MiniMax H3** in one click with **Upgrade to HD**:
+
+![Fast Draft Upgrade to HD and Composer Prompt Polish](docs/screenshots/06-fast-draft-upgrade-and-polish.png)
+
+### 3. Pinpoint `Mark area` Region Highlighter (Zero Manual Alpha Masks)
+Need to change one specific sign, shirt, or object in a busy photo? Click **Mark area** on `<Picture 1>` in the reference tray and brush roughly over the target spot — Frank Media passes both the clean original and your highlighted location guide to `Qwen3-VL-32B` while keeping a single clean chip in your tray:
+
+![Mark Area Region Highlighter Modal](docs/screenshots/07-highlight-region-marker.png)
+
+### 4. Multi-Turn Multi-Reference (`1–16` Images) Editing
+Drag, drop, or `Ctrl+V` paste up to **16 reference images** directly into the composer. Refer to them naturally (`<Picture 1>`, `<Picture 2>`, or `@1`, `@2`), or simply write a conversational follow-up like *"now add aurora borealis across the sky"*:
 
 ![Multi-Reference Iteration and Composer Tray](docs/screenshots/03-reference-iteration.png)
 
-### 3. 1-Click Short Video + Synchronized Audio & Transparent Pipeline Details
-Click **Animate Clip** on any image (or switch to **Video + Audio** mode) to generate 24 fps H.264 MP4 clips with synchronized ambient/SFX audio. The header's live **UMA GPU Pill** tracks real-time VRAM usage and idle auto-unload countdown, with a 1-click **Free GPU** button whenever you want unified memory back immediately:
+### 5. Short Video + Synchronized Audio, `Extend +5s` & Start → End Keyframes
+Click **Animate** on any image (or switch to **Video** mode) to generate 24 fps H.264 MP4 clips with synchronized ambient/foley audio, continue scenes seamlessly with **Extend +5s**, or drop 2 frames in `Video` mode for **Start Frame → End Frame** transitions:
 
-![24fps Video+Audio Player and AI Director Details](docs/screenshots/04-video-and-pipeline-details.png)
+![24fps Video+Audio Player and Details](docs/screenshots/04-video-and-pipeline-details.png)
+
+### 6. Cross-Session Media Gallery & Favorites (`★`)
+Star your favorite images and video clips and browse, filter (`All / Favorites / Images / Videos`), or search by prompt across every studio session — jumping back into any conversation with one click:
+
+![Cross-Session Media Gallery and Favorites](docs/screenshots/08-media-gallery-and-favorites.png)
 
 ---
 
