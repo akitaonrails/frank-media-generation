@@ -4,6 +4,7 @@
   const refs = [];
   const videoRefs = [];
   let audioRef = null; // { id, url, name }
+  let extendRef = null; // { id, name } — the clip "Extend +5s" continues
   let videoPairMode = "start_end"; // "start_end" | "characters"
   let prePolishPrompt = null;
 
@@ -32,6 +33,10 @@
     if (audioInput) {
       audioInput.value = audioRef?.id || "";
     }
+    const extendInput = qs("#extend-video-input");
+    if (extendInput) {
+      extendInput.value = extendRef?.id || "";
+    }
     const countBadge = qs("#ref-count-badge");
     if (countBadge) {
       if (refs.length > 0 || videoRefs.length > 0) {
@@ -50,7 +55,7 @@
   function renderRefTray() {
     const tray = qs("#ref-tray");
     if (!tray) return;
-    if (refs.length === 0 && videoRefs.length === 0 && !audioRef) {
+    if (refs.length === 0 && videoRefs.length === 0 && !audioRef && !extendRef) {
       tray.innerHTML = "";
       tray.classList.add("hidden");
       return;
@@ -150,7 +155,22 @@
          </div>`
       : "";
 
-    tray.innerHTML = chipsHtml + pairToggleHtml + videoChipsHtml + audioChipHtml;
+    const extendChipHtml = extendRef
+      ? `<div class="group relative flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/35 p-1.5 pr-2.5 shadow-sm">
+           <div class="flex h-11 w-11 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-sm font-semibold text-emerald-300">+5s</div>
+           <div class="flex flex-col items-start text-xs leading-tight">
+             <div class="font-semibold text-emerald-300">Continuing clip</div>
+             <div class="max-w-[120px] truncate text-[11px] text-zinc-300">${escapeHtml(extendRef.name || "clip.mp4")}</div>
+           </div>
+           <button type="button" data-action="clear-extend-ref" aria-label="Stop extending this clip"
+             class="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800 text-zinc-400 hover:bg-red-500/20 hover:text-red-300 transition">
+             ×
+           </button>
+         </div>`
+      : "";
+
+    tray.innerHTML =
+      extendChipHtml + chipsHtml + pairToggleHtml + videoChipsHtml + audioChipHtml;
   }
 
   function escapeHtml(s) {
@@ -310,68 +330,6 @@
       }
       renderRefTray();
     }
-
-  async function extractVideoLastFrameBlob(videoUrl) {
-    return new Promise((resolve, reject) => {
-      const vid = document.createElement("video");
-      vid.crossOrigin = "anonymous";
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.preload = "auto";
-
-      const cleanup = () => {
-        vid.removeAttribute("src");
-        vid.load();
-      };
-
-      vid.addEventListener(
-        "error",
-        () => {
-          cleanup();
-          reject(new Error("Could not load video frame"));
-        },
-        { once: true }
-      );
-
-      vid.addEventListener(
-        "loadedmetadata",
-        () => {
-          const targetTime = Math.max(0, (vid.duration || 0) - 0.08);
-          vid.currentTime = targetTime;
-        },
-        { once: true }
-      );
-
-      vid.addEventListener(
-        "seeked",
-        () => {
-          try {
-            const w = vid.videoWidth || 1280;
-            const h = vid.videoHeight || 720;
-            const canvas = document.createElement("canvas");
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext("2d");
-            ctx.drawImage(vid, 0, 0, w, h);
-            canvas.toBlob(
-              (blob) => {
-                cleanup();
-                if (blob) resolve(blob);
-                else reject(new Error("Could not encode video frame"));
-              },
-              "image/png"
-            );
-          } catch (err) {
-            cleanup();
-            reject(err);
-          }
-        },
-        { once: true }
-      );
-
-      vid.src = videoUrl;
-    });
-  }
 
   function setAspect(aspect) {
     const hidden = qs("#aspect-input");
@@ -569,6 +527,7 @@
           !val &&
           !(mode === "video" && refs.length > 0) &&
           !audioRef &&
+          !extendRef &&
           videoRefs.length === 0
         ) {
           e.preventDefault();
@@ -694,6 +653,13 @@
 
       if (action === "clear-audio-ref") {
         audioRef = null;
+        syncHiddenRefInput();
+        return;
+      }
+
+      if (action === "clear-extend-ref") {
+        extendRef = null;
+        if (promptInput) promptInput.placeholder = promptInput.dataset.defaultPlaceholder || "";
         syncHiddenRefInput();
         return;
       }
@@ -872,26 +838,23 @@
       }
 
       if (action === "extend-video") {
-        const videoUrl = target.getAttribute("data-video-url");
-        if (!videoUrl) return;
-        showStatus("Capturing final frame to continue clip…");
-        extractVideoLastFrameBlob(videoUrl)
-          .then(async (blob) => {
-            refs.length = 0;
-            syncHiddenRefInput();
-            const file = new File([blob], "last-frame.png", { type: "image/png" });
-            await uploadFiles([file]);
-            setMode("video");
-            setDuration("5");
-            if (promptInput) {
-              promptInput.placeholder =
-                "Describe what happens next in the scene (motion & audio)…";
-              promptInput.focus();
-            }
-          })
-          .catch((err) => {
-            showStatus(`Could not capture last frame: ${err.message || err}`, true);
-          });
+        const assetId = target.getAttribute("data-asset-id");
+        if (!assetId) return;
+        // The server continues the real clip (motion + sound); other video refs and audio
+        // guides don't apply, while attached pictures still act as identity references.
+        extendRef = { id: assetId, name: target.getAttribute("data-asset-name") || "clip.mp4" };
+        videoRefs.length = 0;
+        audioRef = null;
+        setMode("video");
+        syncHiddenRefInput();
+        if (promptInput) {
+          if (!promptInput.dataset.defaultPlaceholder) {
+            promptInput.dataset.defaultPlaceholder = promptInput.placeholder || "";
+          }
+          promptInput.placeholder =
+            "What happens next? (optional — leave empty to keep the motion going)";
+          promptInput.focus();
+        }
         return;
       }
 

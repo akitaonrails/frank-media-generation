@@ -115,6 +115,8 @@ pub struct ChatMessage {
     pub steps: Option<u32>,
     pub elapsed_ms: Option<i64>,
     pub created_at: String,
+    /// Whether the executed plan was recorded (enables "Upgrade to HD" / "Extend +5s").
+    pub has_plan: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,8 @@ pub struct AssistantCompletion {
     pub seed: u64,
     pub steps: u32,
     pub elapsed_ms: i64,
+    /// Serialized executed plan (`director::PlanRecord`), when the job was a fresh generation.
+    pub plan_json: Option<String>,
 }
 
 #[derive(Clone)]
@@ -241,6 +245,17 @@ impl Db {
                 "ALTER TABLE assets ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+
+        // Idempotent schema evolution: the executed director plan (JSON) on assistant messages,
+        // used by follow-up actions ("Upgrade to HD", "Extend +5s") to re-run the same job.
+        let has_plan_json: bool = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|col| col == "plan_json");
+        if !has_plan_json {
+            conn.execute("ALTER TABLE messages ADD COLUMN plan_json TEXT", [])?;
         }
 
         Ok(())
@@ -612,6 +627,7 @@ impl Db {
                  seed = ?6,
                  steps = ?7,
                  elapsed_ms = ?8,
+                 plan_json = ?10,
                  error_text = NULL
              WHERE id = ?9",
             params![
@@ -624,6 +640,7 @@ impl Db {
                 done.steps as i64,
                 done.elapsed_ms,
                 done.assistant_message_id,
+                done.plan_json,
             ],
         )?;
         Ok(())
@@ -673,13 +690,30 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// The recorded plan of the completed assistant message that produced `asset_id`.
+    pub fn plan_json_for_output_asset(&self, asset_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT plan_json FROM messages
+             WHERE output_asset_id = ?1 AND role = 'assistant' AND status = 'completed'
+               AND plan_json IS NOT NULL
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![asset_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<ChatMessage>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT m.id, m.thread_id, m.role, m.prompt, m.enhanced_prompt, m.mode_requested,
                     m.aspect_requested, m.duration_secs, m.workflow_used, m.stack_used,
                     m.director_notes, m.status, m.error_text, m.output_asset_id, m.job_id,
-                    m.seed, m.steps, m.elapsed_ms, m.created_at
+                    m.seed, m.steps, m.elapsed_ms, m.created_at,
+                    m.plan_json IS NOT NULL
              FROM messages m
              WHERE m.thread_id = ?1
              ORDER BY m.created_at ASC",
@@ -705,6 +739,7 @@ impl Db {
             steps: Option<i64>,
             elapsed_ms: Option<i64>,
             created_at: String,
+            has_plan: bool,
         }
 
         let raw_rows = stmt.query_map(params![thread_id], |row| {
@@ -728,6 +763,7 @@ impl Db {
                 steps: row.get(16)?,
                 elapsed_ms: row.get(17)?,
                 created_at: row.get(18)?,
+                has_plan: row.get(19)?,
             })
         })?;
 
@@ -786,6 +822,7 @@ impl Db {
                 steps: raw.steps.map(|v| v as u32),
                 elapsed_ms: raw.elapsed_ms,
                 created_at: raw.created_at,
+                has_plan: raw.has_plan,
             });
         }
         Ok(out)
@@ -908,6 +945,7 @@ mod tests {
             seed: 10,
             steps: 8,
             elapsed_ms: 1200,
+            plan_json: None,
         })
         .unwrap();
 
@@ -932,6 +970,7 @@ mod tests {
             seed: 11,
             steps: 8,
             elapsed_ms: 4500,
+            plan_json: None,
         })
         .unwrap();
 

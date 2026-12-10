@@ -21,8 +21,8 @@ use crate::{
     db::MediaAsset,
     director::{AspectPreset, RequestedMode, VideoPairMode},
     orchestrator::{
-        GpuStatusSnapshot, MediaOrchestrator, SubmitGenerationRequest, probe_audio_duration_secs,
-        probe_video_file,
+        FollowupAction, GpuStatusSnapshot, MediaOrchestrator, SubmitGenerationRequest,
+        probe_audio_duration_secs, probe_video_file,
     },
 };
 
@@ -232,6 +232,12 @@ pub struct GenerateForm {
     pub seed: String,
     #[serde(default)]
     pub video_pair: String,
+    /// "Upgrade to HD" on a finished 540p video card: the source video asset id.
+    #[serde(default)]
+    pub upscale_video_id: String,
+    /// "Extend +5s": the video asset id being continued (the prompt says what happens next).
+    #[serde(default)]
+    pub extend_video_id: String,
 }
 
 #[route(POST "/api/generate")]
@@ -276,7 +282,18 @@ pub async fn generate_turn(cx: &Cx, Form(form): Form<GenerateForm>) -> Result<Se
         }
     };
 
+    let followup = match (form.upscale_video_id.trim(), form.extend_video_id.trim()) {
+        ("", "") => FollowupAction::None,
+        ("", id) => FollowupAction::Extend {
+            source_video_asset_id: id.to_string(),
+        },
+        (id, _) => FollowupAction::UpgradeHd {
+            source_video_asset_id: id.to_string(),
+        },
+    };
+
     if form.prompt.trim().is_empty()
+        && followup == FollowupAction::None
         && !(mode == RequestedMode::Video && !ref_ids.is_empty())
         && audio_guide_asset_id.is_none()
         && video_ids.is_empty()
@@ -309,6 +326,7 @@ pub async fn generate_turn(cx: &Cx, Form(form): Form<GenerateForm>) -> Result<Se
             audio_guide_asset_id,
             explicit_seed,
             video_pair_mode,
+            followup,
         })
         .await
         .tc()?;

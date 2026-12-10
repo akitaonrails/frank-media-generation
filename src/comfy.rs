@@ -534,8 +534,74 @@ impl Default for WsStageTracker {
     }
 }
 
+/// The refine sampler of the two-stage HD graph (`workflows::wire_hd_two_stage_upscale`).
+const HD_REFINE_SAMPLER_NODE: &str = "36";
+
 fn describe_node_stage(class_type: Option<&str>, node_id: &str) -> (ComfyStageKind, &'static str) {
     match class_type {
+        Some("SpectrumApplyMiniMaxH3") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Arming Spectrum step forecaster (faster sampling)…",
+        ),
+        Some("MinimaxH3LatentUpscaler3D") => (
+            ComfyStageKind::SamplingSteps,
+            "Upscaling the video latent to HD…",
+        ),
+        Some("SplitSigmas" | "ManualSigmas" | "LTXVSeparateAVLatent" | "LTXVConcatAVLatent") => (
+            ComfyStageKind::SamplingSteps,
+            "Preparing the HD refine pass…",
+        ),
+        Some("CheckpointLoaderSimple") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Loading the SAM 3.1 subject tracker…",
+        ),
+        Some("SAM3_VideoTrack" | "SAM3_TrackToMask") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Tracking the subject through the clip (SAM 3.1)…",
+        ),
+        Some("MVEx_SubjectCrop" | "NKDMaskOps" | "NKDMaskOpsLean" | "NKDAVLatent") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Cropping and masking the tracked subject…",
+        ),
+        Some("MVEx_SubjectUncrop") => (
+            ComfyStageKind::PostProcessing,
+            "Blending the new subject back into the original frames…",
+        ),
+        Some(
+            "MiniMaxH3CropTo32" | "MiniMaxH3AVExtensionController" | "MiniMaxH3StartMaskedContext",
+        ) => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Holding the clip's last moments as context for the extension…",
+        ),
+        Some("MiniMaxH3StreamLiveExtensionAVToVHS") => (
+            ComfyStageKind::PostProcessing,
+            "Stitching the extension onto the clip (MP4 + audio)…",
+        ),
+        Some(
+            "AUSBOSS_NODES_ImageCropRotatePad"
+            | "AitrepreneurOutpaintPrepare"
+            | "AitrepreneurOutpaintSourceImage"
+            | "AitrepreneurOutpaintAnchor",
+        ) => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Padding the canvas around the original picture…",
+        ),
+        Some("AitrepreneurOutpaintDetailPass") => (
+            ComfyStageKind::SamplingSteps,
+            "Detailing the new areas at full resolution…",
+        ),
+        Some("AUSBOSS_NODES_StitchInpaint") => (
+            ComfyStageKind::PostProcessing,
+            "Blending the new areas around the original…",
+        ),
+        Some("MiniMaxH3PromptWeight") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Encoding prompt & visual references on GPU…",
+        ),
+        Some("PixelDriftFix") => (
+            ComfyStageKind::PostProcessing,
+            "Re-aligning the edit to the original pixels…",
+        ),
         Some("UNETLoader") => (
             ComfyStageKind::LoadingOrEncoding,
             "Loading diffusion transformer weights into unified VRAM…",
@@ -703,6 +769,23 @@ where
                     format!("Sampling step {val} of {max}"),
                 ),
             };
+            // Two-stage HD graphs sample twice (base pass `24`, HD refine `36`): report the
+            // passes as two halves of one scale so the monotonic job percent keeps moving.
+            let (val, max, detail) = match (
+                stage_kind,
+                node.as_deref(),
+                api_graph.get(HD_REFINE_SAMPLER_NODE).is_some(),
+            ) {
+                (ComfyStageKind::SamplingSteps, Some("24"), true) => {
+                    (val, max * 2, format!("Base pass step {val} of {max}"))
+                }
+                (ComfyStageKind::SamplingSteps, Some(HD_REFINE_SAMPLER_NODE), true) => (
+                    max + val,
+                    max * 2,
+                    format!("Refining in HD — step {val} of {max}"),
+                ),
+                _ => (val, max, detail),
+            };
             state.stage_kind = stage_kind;
             state.last_step = val;
             state.last_total_steps = max;
@@ -852,6 +935,50 @@ mod tests {
     use crate::workflows::{WorkflowKind, WorkflowSpec, build_api_prompt};
 
     #[test]
+    fn hd_two_stage_progress_spans_both_sampling_passes() {
+        let graph = build_api_prompt(&WorkflowSpec {
+            kind: WorkflowKind::MinimaxVideoT2VA,
+            width: 960,
+            height: 544,
+            steps: 8,
+            video_frames: 124,
+            hd_upscale_to: Some((1344, 768)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tracker = WsStageTracker::default();
+        let mut ticks = Vec::new();
+        let mut send = |ev: Value, ticks: &mut Vec<ComfyProgressTick>| {
+            handle_ws_event(&ev, "p", &graph, 8, &mut tracker, &mut |t| ticks.push(t)).unwrap();
+        };
+        send(
+            json!({"type": "progress", "data": {"prompt_id": "p", "node": "24", "value": 4, "max": 4}}),
+            &mut ticks,
+        );
+        let base = ticks.last().unwrap();
+        assert_eq!((base.step, base.total_steps), (4, 8));
+        assert!(base.detail.starts_with("Base pass"));
+
+        send(
+            json!({"type": "executing", "data": {"prompt_id": "p", "node": "32"}}),
+            &mut ticks,
+        );
+        assert!(ticks.last().unwrap().detail.contains("Upscaling"));
+        assert_eq!(
+            ticks.last().unwrap().stage_kind,
+            ComfyStageKind::SamplingSteps
+        );
+
+        send(
+            json!({"type": "progress", "data": {"prompt_id": "p", "node": "36", "value": 2, "max": 5}}),
+            &mut ticks,
+        );
+        let refine = ticks.last().unwrap();
+        assert_eq!((refine.step, refine.total_steps), (7, 10));
+        assert!(refine.detail.contains("Refining in HD"));
+    }
+
+    #[test]
     fn ws_events_map_class_types_and_keep_vhs_mux_in_post_processing() {
         let spec = WorkflowSpec {
             kind: WorkflowKind::MinimaxVideoFL2VA,
@@ -866,6 +993,7 @@ mod tests {
             uploaded_audio: None,
             video_frames: 124,
             filename_prefix: "frank_test".to_string(),
+            ..Default::default()
         };
         let graph = build_api_prompt(&spec).expect("build api prompt");
         let mut tracker = WsStageTracker::default();

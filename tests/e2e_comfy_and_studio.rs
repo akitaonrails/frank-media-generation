@@ -9,7 +9,7 @@ use frank_media_generation::{
     build_app,
     config::{AppConfig, BackendMode},
     director::{AspectPreset, RequestedMode, VideoPairMode},
-    orchestrator::{JobPhase, SubmitGenerationRequest},
+    orchestrator::{FollowupAction, JobPhase, SubmitGenerationRequest},
 };
 use futures_util::SinkExt;
 use image::{ImageFormat, Rgba, RgbaImage};
@@ -359,6 +359,7 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             audio_guide_asset_id: None,
             explicit_seed: Some(12345),
             video_pair_mode: VideoPairMode::Auto,
+            followup: FollowupAction::None,
         })
         .await
         .unwrap();
@@ -404,6 +405,7 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             audio_guide_asset_id: None,
             explicit_seed: Some(54321),
             video_pair_mode: VideoPairMode::Auto,
+            followup: FollowupAction::None,
         })
         .await
         .unwrap();
@@ -494,6 +496,7 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             audio_guide_asset_id: Some(song_id),
             explicit_seed: Some(98765),
             video_pair_mode: VideoPairMode::Auto,
+            followup: FollowupAction::None,
         })
         .await
         .unwrap();

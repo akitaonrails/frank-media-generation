@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod director;
 pub mod docker_ctl;
+pub mod highlight_restore;
 pub mod icons;
 pub mod mock_backend;
 pub mod orchestrator;

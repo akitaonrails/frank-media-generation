@@ -17,9 +17,28 @@
   "3": {
     "class_type": "MiniMaxH3SigmaShift",
     "inputs": {
-      "model": ["2", 0],
+      "model": ["8", 0],
       "shift_video": 12.0,
       "shift_audio": 3.0
+    }
+  },
+  "8": {
+    "class_type": "SpectrumApplyMiniMaxH3",
+    "inputs": {
+      "model": ["2", 0],
+      "enabled": true,
+      "blend_weight": 0.5,
+      "degree": 1,
+      "ridge_lambda": 0.1,
+      "window_size": 2.0,
+      "flex_window": 0.75,
+      "warmup_steps": 1,
+      "tail_actual_steps": 1,
+      "max_history": 8,
+      "debug": false,
+      "history_storage": "system_ram",
+      "bootstrap_first_forecast": true,
+      "offline_smoothing_replay": true
     }
   },
   "4": {

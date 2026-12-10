@@ -21,7 +21,7 @@ Explore compositions rapidly in 8-step **Fast Draft** (`MOSS`), expand short ide
 ![Fast Draft Upgrade to HD and Composer Prompt Polish](docs/screenshots/06-fast-draft-upgrade-and-polish.png)
 
 ### 3. Pinpoint `Mark area` Region Highlighter (Zero Manual Alpha Masks)
-Need to change one specific sign, shirt, or object in a busy photo? Click **Mark area** on `<Picture 1>` in the reference tray and brush roughly over the target spot — Frank Media passes both the clean original and your highlighted location guide to `Qwen3-VL-32B` while keeping a single clean chip in your tray:
+Need to change one specific sign, shirt, or object in a busy photo? Click **Mark area** on `<Picture 1>` in the reference tray and brush roughly over the target spot — Frank Media passes both the clean original and your highlighted location guide to `Qwen3-VL-32B` while keeping a single clean chip in your tray. After generation, everything outside your (feathered) brush strokes is restored from the original, so only the marked area changes:
 
 ![Mark Area Region Highlighter Modal](docs/screenshots/07-highlight-region-marker.png)
 
@@ -50,15 +50,20 @@ Star your favorite images and video clips and browse, filter (`All / Favorites /
   - **Warm-stack queue affinity** runs queued jobs targeting the already-loaded 50 GB GPU stack first so unified VRAM isn't thrashed over NFS, and uses an **activity-aware timeout** that resets whenever steps progress or AMD GPU utilization is active.
 - **Pinpoint `Mark area` Highlighter & Video Storytelling**:
   - Paint a quick highlight over any object on `<Picture 1>` via **Mark area** — passes both the clean original and highlighted region guide to `Qwen3-VL-32B` without manual alpha masks or duplicate chips.
-  - **Extend +5s** on any generated video captures the final frame automatically to continue the scene, attaching 2 frames in `Video` mode enables 1-click **Start Frame → End Frame** transitions (`⇄` Swap or `Characters` cast mode), dropping an `.mp3`/`.wav` song or voice clip anchors **native Audio Guide lip-sync** (`MiniMaxH3AddGuide`), and attaching a reference `.mp4`/`.webm` clip alongside a photo runs **generative Actor / Motion Transfer** (`<Picture 1>` + `<Video 1>`).
+  - **Extend +5s** on any video continues the real clip: its last 39 frames and sound become a protected prefix (`MiniMaxH3StartMaskedContext`), so motion, camera and audio carry on without a cut, and the result is one stitched MP4 (source + ~5.7s of new footage). Type what happens next, or leave the prompt empty to keep the motion going; attaching 2 frames in `Video` mode enables 1-click **Start Frame → End Frame** transitions (`⇄` Swap or `Characters` cast mode), dropping an `.mp3`/`.wav` song or voice clip anchors **native Audio Guide lip-sync** (`MiniMaxH3AddGuide`), and attaching a reference `.mp4`/`.webm` clip alongside a photo runs **generative Actor / Motion Transfer** (`<Picture 1>` + `<Video 1>`).
 - **LLM & Agent REST API (`/api/v1` + `/llms.txt` + OpenAPI 3.1)**:
   - Self-discoverable plain-text agent manual (`GET /llms.txt`), OpenAPI 3.1 schema (`GET /api/v1/openapi.json`), inline base64 or multipart uploads, synchronous single-call `"wait": true` image generation, and async job polling (`GET /api/v1/jobs/{job_id}`). See **[docs/API.md](docs/API.md)**.
 - **Cross-Session Media Gallery, Favorites (`★`) & Fast Draft → HD Upgrade**:
   - Switch between **Studio** and **Gallery** (`All / Favorites / Images / Videos` + prompt search), star favorite creations, and click **Upgrade to HD** on 8-step `Fast Draft` (`MOSS`) outputs to refine winners in 2K `MiniMax H3`.
+  - **Upgrade to HD** on any balanced `540p` video re-runs the same clip (same prompt, references and seed) as a two-stage render: 4 base steps at `540p`, a learned 3D latent upscale (`MinimaxH3LatentUpscaler3D`) to the `1344×768` tier, then a short HD refine pass.
 - **Built-In AI Director**:
-  - Automatically routes prompts and references across **7 ROCm-validated headless pipelines**, with Strix-Halo-tuned `540p` balanced video defaults (~3.2× faster 3D attention; write `"720p"` or `"hd video"` to step up to `1344×768`).
+  - Automatically routes prompts and references across **10 ROCm-validated headless pipelines**, with Strix-Halo-tuned `540p` balanced video defaults (~3.2× faster 3D attention; write `"720p"` or `"hd video"` to step up to `1344×768`).
   - Supports **conversational follow-ups** — editing or animating the previous image in a thread without re-uploading it.
   - Normalizes human shorthands (`@1`, `@img2`, `ref 2`, `image 3`) into the 1-based `<Picture K>` conditioning tokens expected by `Qwen3-VL-32B`, and auto-matches `<Picture 1>`'s aspect ratio on edits unless overridden.
+  - **Outpaint** by just asking: "zoom out", "uncrop", "outpaint to 16:9" or "show her full body" on one picture pads the canvas and fills the new areas in the same medium (`AUSBOSS` crop/pad stitcher + `AitrepreneurOutpaintAnchor` so no grey bars, plus a native-resolution detail pass), with the original pixels untouched.
+  - **Subject swap**: one photo + one clip with "swap her face with <Picture 1>" or "replace the dancer with @1" tracks the head or the whole person through the clip with **SAM 3.1**, regenerates only that region and blends it back, so background, camera and sound stay the source's own.
+  - Re-aligns single-photo in-place edits onto the original with `PixelDriftFix` (SIFT homography) so untouched areas don't drift by a few pixels; skipped for reframing edits ("zoom out", "new angle"), multi-reference compositions and highlighted-region edits.
+  - Runs every MiniMax H3 video with the **Spectrum** step forecaster (`SpectrumApplyMiniMaxH3`) for faster sampling.
   - Optional integration with **[llama-swap](https://github.com/mostlygeek/llama-swap)** (or any OpenAI-compatible local LLM) for prompt enrichment when the GPU is idle, automatically calling `/unload` afterwards so LLM weights never collide with 46–52 GB diffusion stacks.
 - **`media-swap` GPU Lifecycle Orchestrator (Built for 64+ GB Unified Memory)**:
   - Guarantees **single-stack exclusivity**: unloads (`POST /free`) and stops any previous ComfyUI stack before starting a different one.
@@ -81,6 +86,9 @@ Frank Media Studio pairs with the three isolated ROCm 7.2 / PyTorch 2.9 containe
 | **Depth Control (`1` ref)** | `comfyui-moss-image` (`:8188`) | `moss_control` | DepthAnythingV2 + `MOSSImageControl` 8-step structure-preserving generation |
 | **Video + Audio (`0` refs)** | `comfyui-minimax` (`:8190`) | `minimax_video_t2va` | **MiniMax H3 Video+Audio** (24 fps H.264 MP4 + synchronized audio, 8-step Turbo V4 LoRA, `17*k + 5` frame grid) |
 | **Animate Frame (`1–2` frames)** | `comfyui-minimax` (`:8190`) | `minimax_video_fl2va` | First-frame (+ optional ending-frame transition & optional `.mp3`/`.wav` `MiniMaxH3AddGuide` song/voice lip-sync) Image-to-Video+Audio |
+| **Outpaint (`1` ref + "zoom out" / "outpaint")** | `comfyui-minimax-image` (`:8189`) | `minimax_image_outpaint` | Padded canvas (`AUSBOSS_NODES_ImageCropRotatePad`), anchored source (`AitrepreneurOutpaintAnchor`), native-resolution `AitrepreneurOutpaintDetailPass`, seamless `StitchInpaint` |
+| **Subject Swap (`1` img + `1` vid + "swap face/actor")** | `comfyui-minimax` (`:8190`) | `minimax_video_subject_swap` | SAM 3.1 video tracking → subject crop → masked FL2VA/Ref2VA regeneration → feathered uncrop into the source frames (source audio kept) |
+| **Extend clip (`Extend +5s`)** | `comfyui-minimax` (`:8190`) | `minimax_video_extend` | Last 39 frames + audio as protected context (`MiniMaxH3StartMaskedContext`), stitched source + extension MP4 |
 | **Multi-Ref Cast & Actor Swap (`1–9` imgs, `1–3` vids)** | `comfyui-minimax` (`:8190`) | `minimax_video_ref2va` | Multi-reference character/style Video+Audio & `<Picture 1>` + `<Video 1>` actor/motion transfer (`MiniMaxH3ReferenceToVideo` + `VHS_LoadVideo` H3) |
 
 ---
@@ -298,7 +306,8 @@ src/
 ├── lib.rs           # Topcoat router builder, static asset loader, /media/* serving
 ├── config.rs        # Environment configuration & StackKind definitions
 ├── db.rs            # Bundled SQLite store (threads, messages, reference bindings, assets)
-├── workflows.rs     # 7 ROCm API workflow builders (32px snapping, 17*k+5 frames, dynamic 1..16 refs)
+├── workflows.rs     # 10 ROCm API workflow builders (32px snapping, 17*k+5 frames, dynamic 1..16 refs)
+├── highlight_restore.rs # Restores original pixels outside a "Mark area" brush mask after highlighted edits
 ├── director.rs      # Zero-node AI Director (intent detection, conversational inheritance, <Picture K> normalization)
 ├── comfy.rs         # Async ComfyUI HTTP + WebSocket client (/upload/image, /prompt, /ws, /history, /view, /free)
 ├── docker_ctl.rs    # Enum-locked Unix-socket Docker controller + AMD sysfs UMA VRAM reader

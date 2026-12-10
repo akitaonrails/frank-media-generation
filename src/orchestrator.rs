@@ -18,7 +18,10 @@ use crate::{
     comfy::{ComfyClient, ComfyStageKind, JobCanceledError, is_job_canceled},
     config::{AppConfig, BackendMode, StackKind},
     db::{AssistantCompletion, Db, MediaAsset, NewGenerationTurn},
-    director::{AiDirector, AspectPreset, DirectorInput, RequestedMode, VideoPairMode},
+    director::{
+        AiDirector, AspectPreset, DirectorInput, DirectorPlan, PlanRecord, RequestedMode,
+        VideoPairMode, plan_extend, plan_hd_upgrade,
+    },
     docker_ctl::{DockerController, VramReading, read_amd_vram},
     mock_backend::run_mock_generation,
     workflows::{UploadedRefVideo, WorkflowKind, WorkflowSpec},
@@ -94,6 +97,34 @@ pub struct SubmitGenerationRequest {
     pub audio_guide_asset_id: Option<String>,
     pub explicit_seed: Option<u64>,
     pub video_pair_mode: VideoPairMode,
+    pub followup: FollowupAction,
+}
+
+/// One-click actions on a finished video card that re-use a recorded plan instead of
+/// asking the director for a fresh one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FollowupAction {
+    #[default]
+    None,
+    /// Re-run the source clip's plan as a two-stage 540p → HD latent upscale (same seed).
+    UpgradeHd { source_video_asset_id: String },
+    /// Continue the source clip (motion + audio) for a few more seconds; the request prompt
+    /// describes what happens next and its reference images act as identity references.
+    Extend { source_video_asset_id: String },
+}
+
+impl FollowupAction {
+    pub fn source_video_asset_id(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::UpgradeHd {
+                source_video_asset_id,
+            }
+            | Self::Extend {
+                source_video_asset_id,
+            } => Some(source_video_asset_id),
+        }
+    }
 }
 
 struct ActiveRuntimeState {
@@ -253,6 +284,11 @@ impl MediaOrchestrator {
             "minimax_video_t2va" => WorkflowKind::MinimaxVideoT2VA.label().to_string(),
             "minimax_video_fl2va" => WorkflowKind::MinimaxVideoFL2VA.label().to_string(),
             "minimax_video_ref2va" => WorkflowKind::MinimaxVideoRef2VA.label().to_string(),
+            "minimax_image_outpaint" => WorkflowKind::MinimaxImageOutpaint.label().to_string(),
+            "minimax_video_extend" => WorkflowKind::MinimaxVideoExtend.label().to_string(),
+            "minimax_video_subject_swap" => {
+                WorkflowKind::MinimaxVideoSubjectSwap.label().to_string()
+            }
             other => other.to_string(),
         });
         let detail = match phase {
@@ -306,8 +342,12 @@ impl MediaOrchestrator {
             .audio_guide_asset_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let has_video_refs = !req.reference_video_asset_ids.is_empty();
+        let followup_source = req.followup.source_video_asset_id().map(str::to_string);
+        let has_video_refs = !req.reference_video_asset_ids.is_empty() || followup_source.is_some();
         let mut turn_ref_ids = req.reference_asset_ids.clone();
+        if let Some(ref src) = followup_source {
+            turn_ref_ids.push(src.clone());
+        }
         for vid_id in req.reference_video_asset_ids.iter().take(3) {
             if !vid_id.trim().is_empty() {
                 turn_ref_ids.push(vid_id.trim().to_string());
@@ -340,7 +380,13 @@ impl MediaOrchestrator {
             has_audio_guide,
             has_video_refs,
         );
-        let prompt_preview = if req.prompt.trim().is_empty() {
+        let prompt_preview = if let FollowupAction::UpgradeHd { .. } = req.followup {
+            "Upgrade to HD".to_string()
+        } else if matches!(req.followup, FollowupAction::Extend { .. })
+            && req.prompt.trim().is_empty()
+        {
+            "Extend clip".to_string()
+        } else if req.prompt.trim().is_empty() {
             if has_video_refs {
                 "Actor / motion reference video".to_string()
             } else if has_audio_guide {
@@ -635,26 +681,37 @@ impl MediaOrchestrator {
                 .filter(|asset| asset.is_audio()),
             _ => None,
         };
-        let plan = self
-            .director
-            .plan(
-                &self.cfg,
-                &DirectorInput {
-                    raw_prompt: req.prompt.clone(),
-                    mode: req.mode,
-                    aspect: req.aspect,
-                    requested_duration_secs: req.duration_secs,
-                    explicit_refs,
-                    explicit_video_refs,
-                    explicit_video_has_audio,
-                    highlight_guide_ref,
-                    audio_guide_ref,
-                    latest_thread_image,
-                    explicit_seed: req.explicit_seed,
-                    video_pair_mode: req.video_pair_mode,
-                },
-            )
-            .await;
+        let plan = if let FollowupAction::UpgradeHd {
+            ref source_video_asset_id,
+        } = req.followup
+        {
+            self.plan_hd_upgrade(source_video_asset_id)?
+        } else if let FollowupAction::Extend {
+            ref source_video_asset_id,
+        } = req.followup
+        {
+            self.plan_extend(source_video_asset_id, &req)?
+        } else {
+            self.director
+                .plan(
+                    &self.cfg,
+                    &DirectorInput {
+                        raw_prompt: req.prompt.clone(),
+                        mode: req.mode,
+                        aspect: req.aspect,
+                        requested_duration_secs: req.duration_secs,
+                        explicit_refs,
+                        explicit_video_refs,
+                        explicit_video_has_audio,
+                        highlight_guide_ref,
+                        audio_guide_ref,
+                        latest_thread_image,
+                        explicit_seed: req.explicit_seed,
+                        video_pair_mode: req.video_pair_mode,
+                    },
+                )
+                .await
+        };
 
         let target_stack = plan.workflow.stack();
         self.db.update_assistant_running(
@@ -713,6 +770,17 @@ impl MediaOrchestrator {
                     .map(|a| a.original_name.clone()),
                 video_frames: plan.video_frames,
                 filename_prefix: format!("frank_{}", &job_id[..8]),
+                align_to_source: plan.align_to_source,
+                hd_upscale_to: plan.hd_upscale_to,
+                swap_whole_person: plan.swap_whole_person,
+                outpaint_pad: plan.outpaint_pad,
+                source_duration_secs: if plan.workflow == WorkflowKind::MinimaxVideoExtend {
+                    plan.effective_video_refs
+                        .first()
+                        .and_then(|v| v.duration_secs)
+                } else {
+                    None
+                },
             };
 
             run_mock_generation(
@@ -843,6 +911,17 @@ impl MediaOrchestrator {
                 uploaded_audio,
                 video_frames: plan.video_frames,
                 filename_prefix: format!("frank_{}", &job_id[..8]),
+                align_to_source: plan.align_to_source,
+                hd_upscale_to: plan.hd_upscale_to,
+                swap_whole_person: plan.swap_whole_person,
+                outpaint_pad: plan.outpaint_pad,
+                source_duration_secs: if plan.workflow == WorkflowKind::MinimaxVideoExtend {
+                    plan.effective_video_refs
+                        .first()
+                        .and_then(|v| v.duration_secs)
+                } else {
+                    None
+                },
             };
 
             job_tx.send_modify(|s| {
@@ -928,18 +1007,26 @@ impl MediaOrchestrator {
             s.percent = 97;
         });
 
+        let (output_bytes, output_mime) = match self
+            .restore_outside_highlight(&plan, &generated.bytes)
+            .await
+        {
+            Some(png) => (png, "image/png".to_string()),
+            None => (generated.bytes, generated.mime_type),
+        };
         let saved_asset = self
             .save_generated_asset(
-                &generated.bytes,
-                &generated.mime_type,
+                &output_bytes,
+                &output_mime,
                 &generated.filename,
                 plan.workflow.is_video(),
-                (plan.width, plan.height),
+                plan.hd_upscale_to.unwrap_or((plan.width, plan.height)),
                 plan.duration_secs,
             )
             .await?;
 
         let elapsed_ms = started_at.elapsed().as_millis() as i64;
+        let plan_json = serde_json::to_string(&plan.to_record()).ok();
         self.db.complete_assistant_message(&AssistantCompletion {
             assistant_message_id: assistant_msg_id.clone(),
             enhanced_prompt: plan.final_prompt,
@@ -950,6 +1037,7 @@ impl MediaOrchestrator {
             seed: plan.seed,
             steps: plan.steps,
             elapsed_ms,
+            plan_json,
         })?;
 
         job_tx.send_modify(|s| {
@@ -962,6 +1050,115 @@ impl MediaOrchestrator {
         });
 
         Ok(())
+    }
+
+    /// Rebuild the recorded plan of the job that produced `source_video_asset_id` as a
+    /// two-stage HD re-run. Fails (and the job fails with this message) when the clip has
+    /// no recorded plan or is already HD.
+    fn plan_hd_upgrade(&self, source_video_asset_id: &str) -> Result<DirectorPlan> {
+        let Some(raw) = self.db.plan_json_for_output_asset(source_video_asset_id)? else {
+            bail!(
+                "Upgrade to HD needs the original generation settings, which aren't recorded for this clip."
+            );
+        };
+        let rec: PlanRecord = serde_json::from_str(&raw)?;
+        let refs = self.db.get_assets_ordered(&rec.ref_asset_ids)?;
+        let video_refs = self.db.get_assets_ordered(&rec.video_ref_asset_ids)?;
+        let audio_guide = match rec.audio_guide_asset_id.as_deref() {
+            Some(id) => self.db.get_asset(id)?,
+            None => None,
+        };
+        if refs.len() != rec.ref_asset_ids.len()
+            || video_refs.len() != rec.video_ref_asset_ids.len()
+            || (rec.audio_guide_asset_id.is_some() && audio_guide.is_none())
+        {
+            bail!("Upgrade to HD: a reference used by the original clip no longer exists.");
+        }
+        plan_hd_upgrade(&rec, refs, video_refs, audio_guide).map_err(anyhow::Error::msg)
+    }
+
+    /// For highlighted-region edits, put `<Picture 1>`'s pixels back outside the brushed area.
+    /// Any failure keeps the model's output as is.
+    async fn restore_outside_highlight(
+        &self,
+        plan: &DirectorPlan,
+        edited: &[u8],
+    ) -> Option<Vec<u8>> {
+        if !plan.restore_outside_guide || plan.effective_refs.len() < 2 {
+            return None;
+        }
+        let source = self
+            .cfg
+            .media_dir
+            .join(&plan.effective_refs.first()?.rel_path);
+        let guide = self
+            .cfg
+            .media_dir
+            .join(&plan.effective_refs.last()?.rel_path);
+        let edited = edited.to_vec();
+        let result = tokio::task::spawn_blocking(move || -> Result<_> {
+            let source = crate::highlight_restore::open_oriented(&source)?;
+            let guide = crate::highlight_restore::open_oriented(&guide)?;
+            crate::highlight_restore::restore_outside_highlight(&edited, &source, &guide)
+        })
+        .await;
+        match result {
+            Ok(Ok(Ok(png))) => Some(png),
+            Ok(Ok(Err(skip))) => {
+                info!("highlight restore skipped: {skip:?}");
+                None
+            }
+            Ok(Err(e)) => {
+                warn!("highlight restore failed: {e:#}");
+                None
+            }
+            Err(e) => {
+                warn!("highlight restore task failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Plan an extension of `source_video_asset_id`. Identity references come from the
+    /// request when attached, otherwise from the source clip's recorded plan.
+    fn plan_extend(
+        &self,
+        source_video_asset_id: &str,
+        req: &SubmitGenerationRequest,
+    ) -> Result<DirectorPlan> {
+        let Some(source) = self
+            .db
+            .get_asset(source_video_asset_id)?
+            .filter(MediaAsset::is_video)
+        else {
+            bail!("Extend: the source clip no longer exists.");
+        };
+        let rec: Option<PlanRecord> = self
+            .db
+            .plan_json_for_output_asset(source_video_asset_id)?
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let identity_ids = if req.reference_asset_ids.is_empty() {
+            rec.as_ref()
+                .map(|r| r.ref_asset_ids.clone())
+                .unwrap_or_default()
+        } else {
+            req.reference_asset_ids.clone()
+        };
+        let identity_refs = self.db.get_assets_ordered(&identity_ids)?;
+        let has_audio = probe_video_file(&self.cfg.media_dir.join(&source.rel_path)).has_audio;
+        let seed = req
+            .explicit_seed
+            .unwrap_or_else(|| rand::random_range(1..9_999_999_999));
+        plan_extend(
+            source,
+            has_audio,
+            rec.as_ref(),
+            identity_refs,
+            &req.prompt,
+            req.duration_secs,
+            seed,
+        )
+        .map_err(anyhow::Error::msg)
     }
 
     async fn ensure_exclusive_rocm_stack(
@@ -1428,6 +1625,7 @@ mod tests {
                 audio_guide_asset_id: None,
                 explicit_seed: Some(1),
                 video_pair_mode: VideoPairMode::Auto,
+                followup: FollowupAction::None,
             })
             .await
             .unwrap();
@@ -1445,6 +1643,7 @@ mod tests {
                 audio_guide_asset_id: None,
                 explicit_seed: Some(2),
                 video_pair_mode: VideoPairMode::Auto,
+                followup: FollowupAction::None,
             })
             .await
             .unwrap();

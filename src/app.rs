@@ -53,6 +53,9 @@ fn friendly_workflow_badge(wf: Option<&str>) -> &'static str {
         Some("minimax_video_t2va" | "minimax_video_fl2va" | "minimax_video_ref2va") => {
             "Video + Audio"
         }
+        Some("minimax_image_outpaint") => "Outpaint",
+        Some("minimax_video_extend") => "Extended Clip",
+        Some("minimax_video_subject_swap") => "Subject Swap",
         _ => "Generated",
     }
 }
@@ -935,6 +938,13 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
             let badge_label = friendly_workflow_badge(msg.workflow_used.as_deref());
             let is_fast_draft = msg.stack_used.as_deref() == Some("moss-image")
                 && !asset.is_video();
+            let can_upgrade_hd = asset.is_video()
+                && msg.has_plan
+                && !matches!(
+                    msg.workflow_used.as_deref(),
+                    Some("minimax_video_extend" | "minimax_video_subject_swap"),
+                )
+                && crate::director::is_hd_upgradable(asset.width, asset.height);
             let star_str = if asset.starred { "true" } else { "false" };
 
             <div class="space-y-3">
@@ -986,9 +996,32 @@ async fn static_assistant_body(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                 // 1-Click Action Bar (short, workflow-focused labels)
                 <div class="flex flex-wrap items-center gap-2 pt-1">
                     if asset.is_video() {
+                        if can_upgrade_hd {
+                            <form method="post" action="/api/generate" class="inline">
+                                <input
+                                    type="hidden"
+                                    name="thread_id"
+                                    value=(msg.thread_id.as_str())
+                                >
+                                <input
+                                    type="hidden"
+                                    name="upscale_video_id"
+                                    value=(asset.id.as_str())
+                                >
+                                <button
+                                    type="submit"
+                                    title="Re-render this clip in HD with the same seed (fast latent upscale)"
+                                    class="inline-flex items-center gap-1.5 rounded-xl bg-amber-400/20 border border-amber-400/40 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-400/30 transition"
+                                >
+                                    icon(data: icons::SPARKLES, size: 14)
+                                    "Upgrade to HD"
+                                </button>
+                            </form>
+                        }
                         <button
                             type="button"
                             data-action="extend-video"
+                            data-asset-id=(asset.id.as_str())
                             data-video-url=(asset.public_url())
                             data-asset-name=(asset.original_name.as_str())
                             class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/20 transition"
@@ -1172,6 +1205,12 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         value=""
                     >
                     <input type="hidden" id="audio-id-input" name="audio_id" value="">
+                    <input
+                        type="hidden"
+                        id="extend-video-input"
+                        name="extend_video_id"
+                        value=""
+                    >
                     <input
                         type="hidden"
                         id="video-pair-input"

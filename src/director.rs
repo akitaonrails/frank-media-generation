@@ -9,8 +9,9 @@ use crate::{
     config::{AppConfig, StackKind},
     db::MediaAsset,
     workflows::{
-        WorkflowKind, frames_to_seconds, normalize_picture_tags, normalize_video_and_picture_tags,
-        seconds_to_minimax_frames, snap_dim_32,
+        EXTEND_CONTEXT_FRAMES, WorkflowKind, extend_generation_frames, frames_to_seconds,
+        minimax_frames_within, normalize_picture_tags, normalize_video_and_picture_tags,
+        seconds_to_minimax_frames, snap_dim_32, subject_swap_canvas,
     },
 };
 
@@ -131,7 +132,227 @@ pub struct DirectorPlan {
     pub effective_video_has_audio: Vec<bool>,
     pub audio_guide_ref: Option<MediaAsset>,
     pub inherited_thread_image: bool,
+    /// Re-register a single-reference in-place edit onto `<Picture 1>` (`PixelDriftFix`).
+    pub align_to_source: bool,
+    /// Two-stage latent-upscale target for "Upgrade to HD" re-runs (never set by `plan`).
+    pub hd_upscale_to: Option<(u32, u32)>,
+    /// Subject swap: track the whole person (`true`) or only the head.
+    pub swap_whole_person: bool,
+    /// Outpaint: pixels added on the left, top, right and bottom of `<Picture 1>`.
+    pub outpaint_pad: [u32; 4],
+    /// Highlighted-region edit: restore `<Picture 1>` outside the guide's brush strokes
+    /// (the guide is the last reference).
+    pub restore_outside_guide: bool,
     pub notes: String,
+}
+
+/// The executed plan, persisted as `messages.plan_json` so follow-up actions can re-run the
+/// exact job (same workflow, prompt, seed and references) without going through the director.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanRecord {
+    pub workflow: WorkflowKind,
+    pub final_prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub steps: u32,
+    pub video_frames: u32,
+    #[serde(default)]
+    pub ref_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub video_ref_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub video_has_audio: Vec<bool>,
+    #[serde(default)]
+    pub audio_guide_asset_id: Option<String>,
+    /// Set when this plan was itself an "Upgrade to HD" re-run (output size).
+    #[serde(default)]
+    pub hd_upscale_to: Option<(u32, u32)>,
+}
+
+impl DirectorPlan {
+    pub fn to_record(&self) -> PlanRecord {
+        PlanRecord {
+            workflow: self.workflow,
+            final_prompt: self.final_prompt.clone(),
+            width: self.width,
+            height: self.height,
+            seed: self.seed,
+            steps: self.steps,
+            video_frames: self.video_frames,
+            ref_asset_ids: self.effective_refs.iter().map(|a| a.id.clone()).collect(),
+            video_ref_asset_ids: self
+                .effective_video_refs
+                .iter()
+                .map(|a| a.id.clone())
+                .collect(),
+            video_has_audio: self.effective_video_has_audio.clone(),
+            audio_guide_asset_id: self.audio_guide_ref.as_ref().map(|a| a.id.clone()),
+            hd_upscale_to: self.hd_upscale_to,
+        }
+    }
+}
+
+/// Video sources at or below this pixel area (540p tier, with slack for non-16:9 aspects)
+/// are offered the two-stage "Upgrade to HD" re-run.
+pub const HD_UPGRADE_MAX_SOURCE_AREA: u32 = 640 * 1024;
+
+pub fn is_hd_upgradable(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width * height <= HD_UPGRADE_MAX_SOURCE_AREA
+}
+
+/// Rebuild a plan from a recorded one as a two-stage HD re-run: the same seed and base size
+/// for the first 4 sigmas, then a latent upscale to the HD tier at the source aspect.
+pub fn plan_hd_upgrade(
+    rec: &PlanRecord,
+    refs: Vec<MediaAsset>,
+    video_refs: Vec<MediaAsset>,
+    audio_guide: Option<MediaAsset>,
+) -> Result<DirectorPlan, String> {
+    if !rec.workflow.supports_hd_upgrade() {
+        return Err(
+            "Upgrade to HD is available for freshly generated videos (not extended clips)."
+                .to_string(),
+        );
+    }
+    if let Some((w, h)) = rec.hd_upscale_to {
+        return Err(format!("This clip was already upgraded to {w}×{h}."));
+    }
+    if !is_hd_upgradable(rec.width, rec.height) {
+        return Err(format!(
+            "This clip is already {}×{}; nothing to upgrade.",
+            rec.width, rec.height
+        ));
+    }
+    let (tw, th) = fit_video_dimensions_to_source(rec.width, rec.height, true);
+    let mut video_has_audio = rec.video_has_audio.clone();
+    video_has_audio.resize(video_refs.len(), false);
+    Ok(DirectorPlan {
+        workflow: rec.workflow,
+        final_prompt: rec.final_prompt.clone(),
+        negative_prompt: String::new(),
+        width: rec.width,
+        height: rec.height,
+        seed: rec.seed,
+        steps: rec.steps,
+        video_frames: rec.video_frames,
+        duration_secs: Some(frames_to_seconds(rec.video_frames)),
+        effective_refs: refs,
+        effective_video_refs: video_refs,
+        effective_video_has_audio: video_has_audio,
+        audio_guide_ref: audio_guide,
+        inherited_thread_image: false,
+        align_to_source: false,
+        hd_upscale_to: Some((tw, th)),
+        swap_whole_person: false,
+        outpaint_pad: [0; 4],
+        restore_outside_guide: false,
+        notes: format!(
+            "Upgrade to HD • {} • same seed • {}×{} → {tw}×{th} latent upscale + refine",
+            rec.workflow.label(),
+            rec.width,
+            rec.height
+        ),
+    })
+}
+
+/// Fixed lead-in for extensions (from the "NEW - AV Extension" reference workflow): the
+/// protected prefix, not the reference pictures, decides pose, camera and sound.
+const EXTEND_PREAMBLE: &str = "Continue directly from the final moment of the selected start clip with no cut, reset, or re-establishment. The incoming protected audiovisual prefix is authoritative for pose, motion, camera trajectory, lighting, environment, object state, voice, ambience, and timing.";
+const EXTEND_IDENTITY_NOTE: &str = "Connected reference images are identity/appearance references only; never pull the subject back toward a reference-image pose, expression, framing, or lighting.";
+const EXTEND_DEFAULT_NEXT: &str = "Continue the exact motion and sound already in progress, then develop the next action naturally.";
+
+/// Default new content per "Extend" click, and the accepted range.
+pub const EXTEND_DEFAULT_SECS: f64 = 5.0;
+
+/// Plan an extension of `source` (a video asset). `what_next` is the user's description of
+/// what happens next (may be empty); `rec` is the source's recorded plan, when it was generated
+/// here, which supplies the scene description. `identity_refs` are optional images that keep
+/// the subject's identity stable.
+pub fn plan_extend(
+    source: MediaAsset,
+    source_has_audio: bool,
+    rec: Option<&PlanRecord>,
+    identity_refs: Vec<MediaAsset>,
+    what_next: &str,
+    new_secs: Option<f64>,
+    seed: u64,
+) -> Result<DirectorPlan, String> {
+    if !source.is_video() {
+        return Err("Extend needs a video clip.".to_string());
+    }
+    let (w, h) = (
+        source.width - source.width % 32,
+        source.height - source.height % 32,
+    );
+    if w < 256 || h < 256 {
+        return Err(format!(
+            "This clip is {}×{}; extensions need at least 256 px per side.",
+            source.width, source.height
+        ));
+    }
+    let mut identity_refs = identity_refs;
+    identity_refs.retain(|a| !a.is_video() && !a.is_audio());
+    identity_refs.truncate(9);
+
+    let next = what_next.trim();
+    let next = if next.is_empty() {
+        EXTEND_DEFAULT_NEXT.to_string()
+    } else if identity_refs.is_empty() {
+        next.to_string()
+    } else {
+        normalize_picture_tags(next, identity_refs.len())
+    };
+    let mut prompt = EXTEND_PREAMBLE.to_string();
+    if !identity_refs.is_empty() {
+        prompt.push(' ');
+        prompt.push_str(EXTEND_IDENTITY_NOTE);
+    }
+    if let Some(r) = rec {
+        prompt.push_str("\n\nScene so far: ");
+        prompt.push_str(r.final_prompt.trim());
+    }
+    prompt.push_str("\n\nWhat happens next: ");
+    prompt.push_str(&next);
+
+    let secs = new_secs.unwrap_or(EXTEND_DEFAULT_SECS).clamp(2.0, 10.0);
+    let frames = extend_generation_frames(secs);
+    let added_secs = f64::from(frames - EXTEND_CONTEXT_FRAMES) / 24.0;
+    let total_secs = source.duration_secs.unwrap_or(0.0) + added_secs;
+    let notes = format!(
+        "{} • continuing {}×{} clip from its last {EXTEND_CONTEXT_FRAMES} frames{} • +{added_secs:.1}s new motion & audio{}",
+        WorkflowKind::MinimaxVideoExtend.label(),
+        w,
+        h,
+        if source_has_audio { " + sound" } else { "" },
+        if identity_refs.is_empty() {
+            String::new()
+        } else {
+            format!(" • {} identity reference(s)", identity_refs.len())
+        }
+    );
+    Ok(DirectorPlan {
+        workflow: WorkflowKind::MinimaxVideoExtend,
+        final_prompt: prompt,
+        negative_prompt: String::new(),
+        width: w,
+        height: h,
+        seed,
+        steps: 8,
+        video_frames: frames,
+        duration_secs: Some(total_secs),
+        effective_refs: identity_refs,
+        effective_video_refs: vec![source],
+        effective_video_has_audio: vec![source_has_audio],
+        audio_guide_ref: None,
+        inherited_thread_image: false,
+        align_to_source: false,
+        hd_upscale_to: None,
+        swap_whole_person: false,
+        outpaint_pad: [0; 4],
+        restore_outside_guide: false,
+        notes,
+    })
 }
 
 pub struct AiDirector {
@@ -258,7 +479,16 @@ impl AiDirector {
         let ref_count = effective_refs.len();
 
         // 2. Choose the optimal workflow
-        let workflow = if has_video_refs {
+        let swap_target = (has_video_refs
+            && effective_refs.len() == 1
+            && effective_video_refs.len() == 1
+            && !has_audio_guide)
+            .then(|| detect_subject_swap_intent(&lower))
+            .flatten();
+        let workflow = if swap_target.is_some() {
+            effective_video_has_audio.truncate(1);
+            WorkflowKind::MinimaxVideoSubjectSwap
+        } else if has_video_refs {
             effective_refs.truncate(9);
             effective_video_refs.truncate(3);
             effective_video_has_audio.truncate(effective_video_refs.len());
@@ -272,6 +502,11 @@ impl AiDirector {
             )
         } else if has_highlight_guide && ref_count >= 1 {
             WorkflowKind::MinimaxImageEdit
+        } else if ref_count == 1
+            && matches!(input.mode, RequestedMode::Auto | RequestedMode::BestImage)
+            && detect_outpaint_intent(&lower)
+        {
+            WorkflowKind::MinimaxImageOutpaint
         } else {
             match input.mode {
                 RequestedMode::FastImage => {
@@ -352,13 +587,25 @@ impl AiDirector {
 
         let steps = match workflow {
             WorkflowKind::MossT2I | WorkflowKind::MossControl => 8,
-            WorkflowKind::MinimaxImageT2I | WorkflowKind::MinimaxImageEdit => 10,
+            WorkflowKind::MinimaxImageT2I
+            | WorkflowKind::MinimaxImageEdit
+            | WorkflowKind::MinimaxImageOutpaint => 10,
             WorkflowKind::MinimaxVideoT2VA
             | WorkflowKind::MinimaxVideoFL2VA
-            | WorkflowKind::MinimaxVideoRef2VA => 8,
+            | WorkflowKind::MinimaxVideoRef2VA
+            | WorkflowKind::MinimaxVideoExtend
+            | WorkflowKind::MinimaxVideoSubjectSwap => 8,
         };
 
-        let (video_frames, duration_secs) = if workflow.is_video() {
+        let (video_frames, duration_secs) = if workflow == WorkflowKind::MinimaxVideoSubjectSwap {
+            let source_secs = effective_video_refs
+                .first()
+                .and_then(|v| v.duration_secs)
+                .filter(|&d| d > 0.8)
+                .unwrap_or(5.2);
+            let frames = minimax_frames_within(source_secs);
+            (frames, Some(frames_to_seconds(frames)))
+        } else if workflow.is_video() {
             let secs = input
                 .requested_duration_secs
                 .or_else(|| parse_duration_from_prompt(&lower))
@@ -404,9 +651,15 @@ impl AiDirector {
             trimmed.to_string()
         };
 
-        let maybe_llm_enriched = self
-            .maybe_enrich_with_llama_swap(cfg, workflow, &base_prompt, final_ref_count)
-            .await;
+        let maybe_llm_enriched = if matches!(
+            workflow,
+            WorkflowKind::MinimaxVideoSubjectSwap | WorkflowKind::MinimaxImageOutpaint
+        ) {
+            None
+        } else {
+            self.maybe_enrich_with_llama_swap(cfg, workflow, &base_prompt, final_ref_count)
+                .await
+        };
         let enriched = maybe_llm_enriched.is_some();
         let working_prompt = maybe_llm_enriched.unwrap_or(base_prompt);
 
@@ -422,6 +675,10 @@ impl AiDirector {
                     final_ref_count,
                     &effective_video_has_audio,
                 ),
+                WorkflowKind::MinimaxVideoSubjectSwap => {
+                    build_subject_swap_prompt(&working_prompt, swap_target == Some(true))
+                }
+                WorkflowKind::MinimaxImageOutpaint => build_outpaint_prompt(&working_prompt),
                 _ => working_prompt,
             }
         };
@@ -430,7 +687,8 @@ impl AiDirector {
         let mut reasons = Vec::new();
         reasons.push(format!("Selected {}", workflow.label()));
         if guide_pic_index.is_some() {
-            reasons.push("targeted highlighted region".to_string());
+            reasons
+                .push("targeted highlighted region (original pixels kept outside it)".to_string());
         } else if inherited_thread_image {
             reasons.push("auto-linked previous chat image as reference".to_string());
         } else if final_ref_count > 0 {
@@ -462,6 +720,33 @@ impl AiDirector {
             reasons.push("prompt enriched via llama-swap".to_string());
         }
 
+        // Pixel-lock single-reference in-place edits. A highlight guide adds a second picture,
+        // and reframing edits (zoom out, new angle, outpaint) must keep their new framing.
+        let align_to_source = workflow == WorkflowKind::MinimaxImageEdit
+            && final_ref_count == 1
+            && guide_pic_index.is_none()
+            && !detect_reframe_intent(&lower);
+        if align_to_source {
+            reasons.push("pixel-locked to <Picture 1>".to_string());
+        }
+        if let Some(whole) = swap_target {
+            reasons.push(format!(
+                "SAM 3.1 tracks the {} in <Video 1>; background, camera and sound kept",
+                if whole { "person" } else { "head" }
+            ));
+        }
+        let swap_whole_person = swap_target == Some(true);
+        let outpaint_pad = if workflow == WorkflowKind::MinimaxImageOutpaint {
+            let (w, h) = effective_refs
+                .first()
+                .map(|r| (r.width, r.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((1024, 1024));
+            outpaint_padding(w, h, input.aspect, &lower)
+        } else {
+            [0; 4]
+        };
+
         DirectorPlan {
             workflow,
             final_prompt,
@@ -477,6 +762,11 @@ impl AiDirector {
             effective_video_has_audio,
             audio_guide_ref: input.audio_guide_ref.clone(),
             inherited_thread_image,
+            align_to_source,
+            hd_upscale_to: None,
+            swap_whole_person,
+            outpaint_pad,
+            restore_outside_guide: guide_pic_index.is_some(),
             notes: reasons.join(" • "),
         }
     }
@@ -737,6 +1027,189 @@ fn aspect_from_dimensions(width: u32, height: u32) -> Option<AspectPreset> {
     }
 }
 
+/// Requests to show more of `<Picture 1>` around its current borders.
+fn detect_outpaint_intent(lower: &str) -> bool {
+    [
+        "outpaint",
+        "out-paint",
+        "uncrop",
+        "zoom out",
+        "zoomed out",
+        "expand the image",
+        "expand the picture",
+        "expand the photo",
+        "expand the canvas",
+        "expand the frame",
+        "extend the image",
+        "extend the picture",
+        "extend the photo",
+        "extend the canvas",
+        "extend the background",
+        "extend the scene",
+        "widen the",
+        "wider view",
+        "show more of",
+        "show what's around",
+        "beyond the edges",
+        "beyond the frame",
+    ]
+    .iter()
+    .any(|c| lower.contains(c))
+}
+
+/// Pixels to add around a `w`×`h` picture (left, top, right, bottom). An aspect preset or a
+/// ratio in the prompt pads just enough to reach that shape; "wider"/"taller"/"full body" pad
+/// one axis; anything else zooms out evenly by 1.4×. A canvas that would grow by less than
+/// 20% is zoomed out by 1.4× in its requested shape.
+pub fn outpaint_padding(w: u32, h: u32, preset: AspectPreset, lower: &str) -> [u32; 4] {
+    let (fw, fh) = (f64::from(w), f64::from(h));
+    let text_ratio = [
+        ("21:9", 21.0 / 9.0),
+        ("16:9", 16.0 / 9.0),
+        ("3:2", 1.5),
+        ("4:3", 4.0 / 3.0),
+        ("1:1", 1.0),
+        ("square", 1.0),
+        ("3:4", 0.75),
+        ("2:3", 2.0 / 3.0),
+        ("9:16", 9.0 / 16.0),
+    ]
+    .iter()
+    .find(|(k, _)| lower.contains(k))
+    .map(|&(_, r)| r);
+    let preset_ratio = match preset {
+        AspectPreset::Auto => None,
+        AspectPreset::Widescreen16x9 => Some(16.0 / 9.0),
+        AspectPreset::Square1x1 => Some(1.0),
+        AspectPreset::Portrait9x16 => Some(9.0 / 16.0),
+        AspectPreset::Photo3x2 => Some(1.5),
+        AspectPreset::Portrait2x3 => Some(2.0 / 3.0),
+    };
+    let full_body = [
+        "full body",
+        "full-body",
+        "head to toe",
+        "legs",
+        "feet",
+        "shoes",
+    ]
+    .iter()
+    .any(|c| lower.contains(c));
+    let (mut cw, mut ch) = if let Some(r) = preset_ratio.or(text_ratio) {
+        ((fh * r).max(fw), (fw / r).max(fh))
+    } else if ["wider", "widen", "panorama", "left and right", "both sides"]
+        .iter()
+        .any(|c| lower.contains(c))
+    {
+        (fw * 1.5, fh)
+    } else if full_body
+        || ["taller", "above and below", "more sky", "the ground"]
+            .iter()
+            .any(|c| lower.contains(c))
+    {
+        (fw, fh * 1.5)
+    } else {
+        (fw * 1.4, fh * 1.4)
+    };
+    if cw * ch < fw * fh * 1.2 {
+        cw *= 1.4;
+        ch *= 1.4;
+    }
+    let pad_w = (cw - fw).round().max(0.0) as u32;
+    let pad_h = (ch - fh).round().max(0.0) as u32;
+    let (top, bottom) = if full_body {
+        let top = pad_h * 15 / 100;
+        (top, pad_h - top)
+    } else {
+        (pad_h / 2, pad_h - pad_h / 2)
+    };
+    [pad_w / 2, top, pad_w - pad_w / 2, bottom]
+}
+
+/// Outpaint prompt from the reference workflow: keep `<Picture 1>` exactly where it is and
+/// continue its medium beyond every edge; the user's words describe what the new areas show.
+fn build_outpaint_prompt(user: &str) -> String {
+    let base = "Outpaint <Picture 1>: extend it into a wider view of the same scene. <Picture 1> stays exactly as it is, at the same position and size. The new areas continue its surroundings seamlessly beyond every edge in exactly the same medium, rendering and look as <Picture 1>: a photograph stays a real photograph with the same camera, lens, depth of field, lighting and color grading; a drawing or painting keeps the same art style. One continuous image.";
+    let user = normalize_picture_tags(user.trim(), 1);
+    if user.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} {user}")
+    }
+}
+
+/// `Some(whole_person)` when a `<Picture 1>` + `<Video 1>` request asks to swap who is in the
+/// clip while keeping its scene: face/head wording → head only; actor/person/body wording
+/// (without face/head) → whole person. Moving the subject into a new scene stays on Ref2VA.
+fn detect_subject_swap_intent(lower: &str) -> Option<bool> {
+    let swap_cues = [
+        "swap",
+        "replace",
+        "switch",
+        "substitute",
+        "put my face",
+        "put her face",
+        "put his face",
+        "faceswap",
+        "deepfake",
+        "instead of",
+    ];
+    if !swap_cues.iter().any(|v| lower.contains(v)) {
+        return None;
+    }
+    let scene_change_cues = [
+        "background",
+        "new scene",
+        "new location",
+        "different location",
+        "different place",
+    ];
+    if scene_change_cues.iter().any(|c| lower.contains(c))
+        && !lower.contains("keep the background")
+        && !lower.contains("keep background")
+        && !lower.contains("same background")
+    {
+        return None;
+    }
+    let whole_cues = ["whole", "body", "outfit", "clothes", "entire"];
+    let head_cues = ["face", "head"];
+    let person_cues = [
+        "actor",
+        "actress",
+        "person",
+        "character",
+        "subject",
+        "man",
+        "woman",
+        "guy",
+        "girl",
+        "dancer",
+        "singer",
+        "people",
+    ];
+    if whole_cues.iter().any(|w| lower.contains(w)) {
+        Some(true)
+    } else if head_cues.iter().any(|w| lower.contains(w)) {
+        Some(false)
+    } else if person_cues.iter().any(|w| lower.contains(w)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Swap prompt in the reference workflow's form: bind `<Subject 1>` to `<Picture 1>`, then the
+/// user's request with tags normalized.
+fn build_subject_swap_prompt(user: &str, whole_person: bool) -> String {
+    let lead = if whole_person {
+        "<Subject 1> is the character represented in <Picture 1>, with <Picture 1>'s face, hair, body and outfit, following the original motion, pose and lighting."
+    } else {
+        "<Subject 1> is the character represented in <Picture 1>. The video is a close up face of <Subject 1>, keeping the original expression, head motion and lighting."
+    };
+    let user = normalize_picture_tags(user.trim(), 1);
+    format!("{lead} {user}")
+}
+
 fn detect_new_scene_cast_intent(lower: &str) -> bool {
     let keep_exact_frame_cues = [
         "keep the background",
@@ -802,6 +1275,27 @@ fn choose_dimensions(
     refs: &[MediaAsset],
     video_refs: &[MediaAsset],
 ) -> (u32, u32, String) {
+    // Outpaint: the output is the padded canvas around <Picture 1>.
+    if workflow == WorkflowKind::MinimaxImageOutpaint {
+        let (w, h) = refs
+            .first()
+            .map(|r| (r.width, r.height))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((1024, 1024));
+        let [l, t, r, b] = outpaint_padding(w, h, preset, lower);
+        let (cw, ch) = (w + l + r, h + t + b);
+        return (cw, ch, format!("{w}×{h} → {cw}×{ch} canvas"));
+    }
+
+    // Subject swaps paste back into the source frames, so the output keeps <Video 1>'s shape.
+    if workflow == WorkflowKind::MinimaxVideoSubjectSwap {
+        let (w, h) = video_refs
+            .first()
+            .map(|v| subject_swap_canvas(v.width, v.height))
+            .unwrap_or((960, 544));
+        return (w, h, format!("{w}×{h} (<Video 1> framing kept)"));
+    }
+
     // Auto-match source resolution for single/multi-ref image editing when aspect is Auto
     if workflow == WorkflowKind::MinimaxImageEdit && preset == AspectPreset::Auto {
         return (0, 0, "auto-matched <Picture 1> aspect".to_string());
@@ -996,10 +1490,60 @@ fn detect_iterative_edit_intent(lower: &str) -> bool {
         "same subject",
         "add sunglasses",
         "swap the ",
+        "zoom out",
+        "outpaint",
+        "uncrop",
     ];
     starters
         .iter()
         .any(|s| lower.starts_with(s) || lower.contains(s))
+}
+
+/// Edits that intentionally change framing or geometry; `PixelDriftFix` would undo them.
+fn detect_reframe_intent(lower: &str) -> bool {
+    let cues = [
+        "zoom out",
+        "zoom in",
+        "zoomed out",
+        "wider shot",
+        "wide shot",
+        "full body",
+        "full-body",
+        "outpaint",
+        "expand the",
+        "extend the",
+        "uncrop",
+        "crop ",
+        "reframe",
+        "camera angle",
+        "different angle",
+        "from above",
+        "from below",
+        "side view",
+        "back view",
+        "rotate",
+        "flip",
+        "mirror",
+        "new pose",
+        "change the pose",
+        "change her pose",
+        "change his pose",
+        "aspect ratio",
+        "16:9",
+        "9:16",
+        "1:1",
+        "portrait orientation",
+        "landscape orientation",
+        "new scene",
+        "new background",
+        "different background",
+        "put her ",
+        "put him ",
+        "put them ",
+        "place her ",
+        "place him ",
+    ];
+    cues.iter().any(|c| lower.contains(c))
 }
 
 fn detect_depth_structure_intent(lower: &str) -> bool {
@@ -1358,12 +1902,58 @@ mod tests {
                 },
             )
             .await;
-        assert_eq!(p8_swap.workflow, WorkflowKind::MinimaxVideoRef2VA);
+        // A face swap that keeps the clip's scene goes to the SAM 3.1 tracked swap, which
+        // pastes back into <Video 1>'s own frames (portrait, 540p tier, source length).
+        assert_eq!(p8_swap.workflow, WorkflowKind::MinimaxVideoSubjectSwap);
         assert_eq!((p8_swap.width, p8_swap.height), (544, 960));
-        assert!(p8_swap.final_prompt.contains("<Picture 1>"));
-        assert!(p8_swap.final_prompt.contains("<Video 1>"));
-        assert!(p8_swap.final_prompt.contains("<Audio 1>"));
-        assert!(p8_swap.notes.contains("bound 1 reference video"));
+        assert_eq!(p8_swap.video_frames, 107);
+        assert!(!p8_swap.swap_whole_person);
+        assert!(
+            p8_swap
+                .final_prompt
+                .starts_with("<Subject 1> is the character represented in <Picture 1>.")
+        );
+        assert!(p8_swap.notes.contains("SAM 3.1 tracks the head"));
+        assert_eq!(p8_swap.effective_video_has_audio, vec![true]);
+    }
+
+    #[test]
+    fn subject_swap_intent_needs_swap_wording_and_a_kept_scene() {
+        assert_eq!(
+            detect_subject_swap_intent("swap her face with <picture 1>"),
+            Some(false)
+        );
+        assert_eq!(
+            detect_subject_swap_intent("replace the head of the singer"),
+            Some(false)
+        );
+        assert_eq!(
+            detect_subject_swap_intent("replace the dancer with @1"),
+            Some(true)
+        );
+        assert_eq!(
+            detect_subject_swap_intent("swap the actor's whole body and outfit for picture 1"),
+            Some(true)
+        );
+        assert_eq!(
+            detect_subject_swap_intent("swap the actor, keep the background"),
+            Some(true)
+        );
+        assert_eq!(
+            detect_subject_swap_intent("put the woman on a beach at sunset"),
+            None
+        );
+        assert_eq!(
+            detect_subject_swap_intent("replace the actor and give it a new background"),
+            None
+        );
+        assert_eq!(
+            detect_subject_swap_intent("make picture 1 dance like video 1"),
+            None
+        );
+        assert_eq!(minimax_frames_within(5.2), 107);
+        assert_eq!(minimax_frames_within(30.0), 243);
+        assert_eq!(minimax_frames_within(0.5), 22);
     }
 
     #[test]
@@ -1387,5 +1977,231 @@ mod tests {
         let video = polish_prompt_deterministic("waves hitting dark cliffs", true, 0);
         assert!(video.contains("Smooth cinematic camera movement"));
         assert!(video.contains("surf"));
+    }
+
+    fn edit_input(prompt: &str, refs: Vec<MediaAsset>) -> DirectorInput {
+        DirectorInput {
+            raw_prompt: prompt.into(),
+            mode: RequestedMode::Auto,
+            aspect: AspectPreset::Auto,
+            requested_duration_secs: None,
+            explicit_refs: refs,
+            explicit_video_refs: vec![],
+            explicit_video_has_audio: vec![],
+            highlight_guide_ref: None,
+            audio_guide_ref: None,
+            latest_thread_image: None,
+            explicit_seed: Some(1),
+            video_pair_mode: VideoPairMode::Auto,
+        }
+    }
+
+    #[tokio::test]
+    async fn pixel_lock_only_for_single_reference_in_place_edits() {
+        let mut cfg = AppConfig::from_env();
+        cfg.llama_swap_url = None;
+        let director = AiDirector::new();
+
+        let in_place = director
+            .plan(
+                &cfg,
+                &edit_input("make the jacket red", vec![dummy_asset("p")]),
+            )
+            .await;
+        assert_eq!(in_place.workflow, WorkflowKind::MinimaxImageEdit);
+        assert!(in_place.align_to_source);
+
+        let reframe = director
+            .plan(
+                &cfg,
+                &edit_input("zoom out to show her full body", vec![dummy_asset("p")]),
+            )
+            .await;
+        assert!(!reframe.align_to_source);
+
+        let composite = director
+            .plan(
+                &cfg,
+                &edit_input(
+                    "put the hat from @2 on @1",
+                    vec![dummy_asset("a"), dummy_asset("b")],
+                ),
+            )
+            .await;
+        assert!(!composite.align_to_source);
+
+        let highlighted = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    highlight_guide_ref: Some(dummy_asset("guide")),
+                    ..edit_input("make this sign wooden", vec![dummy_asset("p")])
+                },
+            )
+            .await;
+        assert!(!highlighted.align_to_source);
+    }
+
+    #[test]
+    fn hd_upgrade_replays_the_recorded_plan_once() {
+        let rec = PlanRecord {
+            workflow: WorkflowKind::MinimaxVideoFL2VA,
+            final_prompt: "She turns and smiles".into(),
+            width: 544,
+            height: 960,
+            seed: 4242,
+            steps: 8,
+            video_frames: 124,
+            ref_asset_ids: vec!["p".into()],
+            video_ref_asset_ids: vec![],
+            video_has_audio: vec![],
+            audio_guide_asset_id: None,
+            hd_upscale_to: None,
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        assert_eq!(serde_json::from_str::<PlanRecord>(&json).unwrap(), rec);
+
+        let plan = plan_hd_upgrade(&rec, vec![dummy_asset("p")], vec![], None).unwrap();
+        assert_eq!(plan.workflow, WorkflowKind::MinimaxVideoFL2VA);
+        assert_eq!(plan.seed, 4242);
+        assert_eq!((plan.width, plan.height), (544, 960));
+        assert_eq!(plan.hd_upscale_to, Some((768, 1344)));
+        assert_eq!(plan.final_prompt, rec.final_prompt);
+        assert_eq!(plan.to_record().hd_upscale_to, Some((768, 1344)));
+
+        let again = plan_hd_upgrade(&plan.to_record(), vec![dummy_asset("p")], vec![], None);
+        assert!(again.is_err(), "an upgraded clip is not upgraded twice");
+
+        let already_hd = PlanRecord {
+            width: 1344,
+            height: 768,
+            ..rec.clone()
+        };
+        assert!(plan_hd_upgrade(&already_hd, vec![], vec![], None).is_err());
+        let image = PlanRecord {
+            workflow: WorkflowKind::MinimaxImageT2I,
+            ..rec
+        };
+        assert!(plan_hd_upgrade(&image, vec![], vec![], None).is_err());
+
+        // Older rows without the field still deserialize.
+        let legacy = r#"{"workflow":"minimax_video_t2va","final_prompt":"x","width":960,"height":544,"seed":1,"steps":8,"video_frames":124}"#;
+        assert!(serde_json::from_str::<PlanRecord>(legacy).is_ok());
+    }
+
+    #[test]
+    fn extend_plan_keeps_the_scene_and_crops_to_the_32px_grid() {
+        let clip = MediaAsset {
+            kind: "generated_video".into(),
+            mime_type: "video/mp4".into(),
+            rel_path: "outputs/clip.mp4".into(),
+            width: 970,
+            height: 544,
+            duration_secs: Some(5.2),
+            ..dummy_asset("clip")
+        };
+        let rec = PlanRecord {
+            workflow: WorkflowKind::MinimaxVideoRef2VA,
+            final_prompt: "A fox trots through snow".into(),
+            width: 960,
+            height: 544,
+            seed: 1,
+            steps: 8,
+            video_frames: 124,
+            ref_asset_ids: vec![],
+            video_ref_asset_ids: vec![],
+            video_has_audio: vec![],
+            audio_guide_asset_id: None,
+            hd_upscale_to: None,
+        };
+        let plan = plan_extend(
+            clip.clone(),
+            true,
+            Some(&rec),
+            vec![dummy_asset("face")],
+            "it jumps over @1's log",
+            None,
+            77,
+        )
+        .unwrap();
+        assert_eq!(plan.workflow, WorkflowKind::MinimaxVideoExtend);
+        assert_eq!((plan.width, plan.height), (960, 544));
+        assert_eq!(plan.video_frames, 175);
+        assert_eq!(plan.seed, 77);
+        assert!(
+            plan.final_prompt
+                .starts_with("Continue directly from the final moment")
+        );
+        assert!(
+            plan.final_prompt
+                .contains("Scene so far: A fox trots through snow")
+        );
+        assert!(plan.final_prompt.contains("<Picture 1>"));
+        assert!(
+            plan.final_prompt
+                .contains("identity/appearance references only")
+        );
+        assert_eq!(plan.effective_video_refs[0].id, "clip");
+        assert_eq!(plan.effective_video_has_audio, vec![true]);
+        let total = plan.duration_secs.unwrap();
+        assert!((total - (5.2 + 136.0 / 24.0)).abs() < 1e-9);
+
+        let bare = plan_extend(clip.clone(), false, None, vec![], "  ", Some(3.0), 5).unwrap();
+        assert!(
+            bare.final_prompt
+                .contains("Continue the exact motion and sound")
+        );
+        assert!(!bare.final_prompt.contains("identity/appearance"));
+        assert_eq!(bare.video_frames, extend_generation_frames(3.0));
+
+        let still = dummy_asset("photo");
+        assert!(plan_extend(still, false, None, vec![], "", None, 1).is_err());
+        let ext_rec = PlanRecord {
+            workflow: WorkflowKind::MinimaxVideoExtend,
+            ..rec
+        };
+        assert!(plan_hd_upgrade(&ext_rec, vec![], vec![], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn outpaint_routes_single_picture_zoom_outs_and_sizes_the_canvas() {
+        assert!(detect_outpaint_intent("zoom out and show the whole street"));
+        assert!(detect_outpaint_intent("outpaint this to 16:9"));
+        assert!(!detect_outpaint_intent("make the sky purple"));
+
+        // Even zoom-out: 1.4x per side, centered.
+        assert_eq!(
+            outpaint_padding(1000, 1000, AspectPreset::Auto, "zoom out"),
+            [200, 200, 200, 200]
+        );
+        // Portrait to 16:9 pads only the width.
+        let [l, t, r, b] = outpaint_padding(900, 1600, AspectPreset::Auto, "outpaint to 16:9");
+        assert_eq!((t, b), (0, 0));
+        assert_eq!(900 + l + r, 2844);
+        // The preset wins over the prompt; same-shape requests still zoom out.
+        let [l, t, r, b] = outpaint_padding(1000, 1000, AspectPreset::Square1x1, "outpaint 16:9");
+        assert_eq!((l + r, t + b), (400, 400));
+        // Full body pads mostly below.
+        let [l, t, r, b] =
+            outpaint_padding(1000, 1000, AspectPreset::Auto, "zoom out to full body");
+        assert_eq!((l, r), (0, 0));
+        assert!(b > t * 5);
+
+        let mut photo = dummy_asset("photo");
+        photo.width = 1024;
+        photo.height = 768;
+        let input = edit_input("zoom out to show the whole room", vec![photo]);
+        let mut cfg = AppConfig::from_env();
+        cfg.llama_swap_url = None;
+        let plan = AiDirector::new().plan(&cfg, &input).await;
+        assert_eq!(plan.workflow, WorkflowKind::MinimaxImageOutpaint);
+        assert_eq!(plan.outpaint_pad, [205, 153, 205, 154]);
+        assert_eq!((plan.width, plan.height), (1434, 1075));
+        assert!(plan.final_prompt.starts_with("Outpaint <Picture 1>"));
+        assert!(
+            plan.final_prompt
+                .ends_with("zoom out to show the whole room")
+        );
+        assert!(!plan.align_to_source);
     }
 }

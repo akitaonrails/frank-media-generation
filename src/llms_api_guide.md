@@ -43,6 +43,26 @@ No API key or session cookie is required on trusted local/LAN deployments. Set `
 - **Reference Videos (`1..3`)**: Refer to them as `<Video 1>`, `<Video 2>`, `<Video 3>` (and `<Audio 1>` for `<Video 1>`'s soundtrack). Attaching `<Picture 1>` + `<Video 1>` runs generative actor/motion transfer (`MiniMaxH3ReferenceToVideo`).
 - **Audio Guide (`audio_guide_id` or inline `audio_guide`)**: Anchors a song or voice `.mp3`/`.wav` at frame 0 via `MiniMaxH3AddGuide` for lip-synced singing/speaking and muxes the original crisp audio onto the output MP4.
 
+### Follow-up actions on a finished video
+- **Upgrade to HD (`upscale_video_asset_id`)**: pass the `output.id` of a generated video at the balanced `≤540p` tier. The studio re-runs that clip's recorded plan (same workflow, prompt, references and seed): 4 base steps at 540p, a `MinimaxH3LatentUpscaler3D` latent upscale to the HD tier (`1344×768`-class, same aspect), then a short refine pass. `prompt` and reference fields are ignored. Returns `400` for assets this studio didn't generate.
+  ```bash
+  curl -sS -X POST "$FRANK_URL/api/v1/generations" -H "Content-Type: application/json" \
+    -d '{"upscale_video_asset_id": "<video output.id>", "wait": true, "wait_timeout_secs": 1800}'
+  ```
+
+- **Extend (`extend_video_asset_id`)**: continue any video asset. `prompt` = what happens next (optional), `duration_secs` = seconds of new content (default `5`, range `2–10`). The clip's last 39 frames and sound are kept as a protected prefix, so motion and audio continue without a cut; the output is one MP4 containing the source plus the extension. Attached reference images are identity references only.
+  ```bash
+  curl -sS -X POST "$FRANK_URL/api/v1/generations" -H "Content-Type: application/json" \
+    -d '{"extend_video_asset_id": "<video id>", "prompt": "She turns toward the camera and laughs", "wait": true, "wait_timeout_secs": 1800}'
+  ```
+
+- **Outpaint**: one reference image plus "zoom out", "outpaint", "uncrop", "expand/extend the image", "wider view"… pads the picture (by 1.4× evenly, to the `aspect` preset or a ratio named in the prompt such as `16:9`, one axis for "wider"/"taller", mostly downward for "full body") and fills the new areas in the same style while `<Picture 1>` stays pixel-identical. Extra words describe what the new areas show.
+
+### Automatic quality steps (no parameters)
+- Every MiniMax H3 video runs with the Spectrum step forecaster (`SpectrumApplyMiniMaxH3`), which skips some transformer evaluations for faster sampling.
+- Highlighted-region edits (`highlight_guide_id`) keep the original pixels everywhere outside the brushed area (feathered), so the rest of the photo can't drift.
+- Single-image in-place edits (one reference, no reframing words like "zoom out" or "new angle", no highlight guide) are re-aligned onto the original photo with `PixelDriftFix`, so untouched areas don't shift by a few pixels.
+
 ---
 
 ## 3. Core Endpoints & Copy-Paste Examples
@@ -192,7 +212,11 @@ curl -sS "$FRANK_URL/api/v1/jobs/$JOB_ID"
 
 ---
 
-### E. Reference Video Actor / Motion Transfer (`<Picture 1>` + `<Video 1>`)
+### E. Reference Video: Subject Swap or Motion Transfer (`<Picture 1>` + `<Video 1>`)
+
+One photo plus one clip is routed by the wording of the prompt:
+- **Subject swap** (`swap` / `replace` / `instead of` + `face`/`head` or `actor`/`person`/`dancer`…, no new background): SAM 3.1 tracks the head (face/head wording) or the whole person through `<Video 1>`, only that region is regenerated with `<Picture 1>`'s identity, and it is blended back into the original frames. Background, camera and sound are the source clip's own; output length is the clip's length (≤10.2 s) at the 540p tier.
+- **Motion transfer** (anything else, e.g. "make <Picture 1> dance like <Video 1> on a beach"): a new clip is rendered from scratch with `<Picture 1>`'s person performing `<Video 1>`'s motion.
 
 Upload a reference video clip (`.mp4`/`.webm`/`.mov`, 2–10s) and a photo of the target person:
 ```bash
