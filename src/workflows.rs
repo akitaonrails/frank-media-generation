@@ -413,7 +413,10 @@ pub fn build_api_prompt(spec: &WorkflowSpec) -> Result<Value> {
             remove_input(&mut graph, "10", "last_frame")?;
 
             insert_load_image_node(&mut graph, "100", &spec.uploaded_images[0])?;
-            set_input(&mut graph, "10", "first_frame", json!(["100", 0]))?;
+            // Center-crop `first_frame` via `ImageScale` (`lanczos` + `crop: "center"`) so
+            // `MiniMaxH3ImageToVideo` (`crop="disabled"` internally) never stretches faces or subjects.
+            insert_image_scale_center_node(&mut graph, "140", "100", w, h)?;
+            set_input(&mut graph, "10", "first_frame", json!(["140", 0]))?;
 
             if let Some(last_img) = spec.uploaded_images.get(1) {
                 insert_load_image_node(&mut graph, "101", last_img)?;
@@ -598,11 +601,37 @@ fn prune_load_image_nodes(graph: &mut Value) {
             let is_load = node
                 .get("class_type")
                 .and_then(Value::as_str)
-                .map(|s| s == "LoadImage" || s == "VHS_LoadVideo")
+                .map(|s| s == "LoadImage" || s == "VHS_LoadVideo" || s == "ImageScale")
                 .unwrap_or(false);
             !(is_100_plus && is_load)
         });
     }
+}
+
+fn insert_image_scale_center_node(
+    graph: &mut Value,
+    node_id: &str,
+    src_image_node_id: &str,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let Some(obj) = graph.as_object_mut() else {
+        bail!("workflow root is not an object");
+    };
+    obj.insert(
+        node_id.to_string(),
+        json!({
+            "class_type": "ImageScale",
+            "inputs": {
+                "image": [src_image_node_id, 0],
+                "upscale_method": "lanczos",
+                "width": width,
+                "height": height,
+                "crop": "center"
+            }
+        }),
+    );
+    Ok(())
 }
 
 fn insert_vhs_load_video_node(
@@ -737,7 +766,10 @@ mod tests {
             filename_prefix: "fl1".into(),
         };
         let g1 = build_api_prompt(&single).unwrap();
-        assert_eq!(g1["10"]["inputs"]["first_frame"], json!(["100", 0]));
+        assert_eq!(g1["10"]["inputs"]["first_frame"], json!(["140", 0]));
+        assert_eq!(g1["140"]["class_type"], "ImageScale");
+        assert_eq!(g1["140"]["inputs"]["crop"], "center");
+        assert_eq!(g1["140"]["inputs"]["image"], json!(["100", 0]));
         assert!(g1["10"]["inputs"].get("last_frame").is_none());
         assert!(g1.get("101").is_none());
 
@@ -746,7 +778,7 @@ mod tests {
             ..single
         };
         let g2 = build_api_prompt(&dual).unwrap();
-        assert_eq!(g2["10"]["inputs"]["first_frame"], json!(["100", 0]));
+        assert_eq!(g2["10"]["inputs"]["first_frame"], json!(["140", 0]));
         assert_eq!(g2["10"]["inputs"]["last_frame"], json!(["101", 0]));
         assert_eq!(g2["101"]["inputs"]["image"], "end.png");
     }
@@ -853,7 +885,8 @@ mod tests {
             filename_prefix: "sing_test".into(),
         };
         let g = build_api_prompt(&spec).unwrap();
-        assert_eq!(g["10"]["inputs"]["first_frame"], json!(["100", 0]));
+        assert_eq!(g["10"]["inputs"]["first_frame"], json!(["140", 0]));
+        assert_eq!(g["140"]["class_type"], "ImageScale");
         assert_eq!(g["120"]["class_type"], "LoadAudio");
         assert_eq!(g["120"]["inputs"]["audio"], "vocal_clip.mp3");
         assert_eq!(g["11"]["class_type"], "MiniMaxH3AddGuide");

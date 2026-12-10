@@ -264,7 +264,12 @@ impl AiDirector {
             effective_video_has_audio.truncate(effective_video_refs.len());
             WorkflowKind::MinimaxVideoRef2VA
         } else if wants_video {
-            choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
+            choose_video_workflow(
+                &lower,
+                input.video_pair_mode,
+                has_audio_guide,
+                &mut effective_refs,
+            )
         } else if has_highlight_guide && ref_count >= 1 {
             WorkflowKind::MinimaxImageEdit
         } else {
@@ -297,9 +302,12 @@ impl AiDirector {
                         WorkflowKind::MinimaxImageT2I
                     }
                 }
-                RequestedMode::Video => {
-                    choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
-                }
+                RequestedMode::Video => choose_video_workflow(
+                    &lower,
+                    input.video_pair_mode,
+                    has_audio_guide,
+                    &mut effective_refs,
+                ),
                 RequestedMode::Auto => {
                     if ref_count >= 1 {
                         if ref_count == 1 && detect_depth_structure_intent(&lower) {
@@ -355,9 +363,21 @@ impl AiDirector {
                 .requested_duration_secs
                 .or_else(|| parse_duration_from_prompt(&lower))
                 .or_else(|| {
+                    // When an audio clip <= 11s is attached (e.g. a voice line or short TikTok meme)
+                    // and duration is Auto, match the audio clip's length so the ending isn't cut off;
+                    // for full 30s-3m songs, keep the crisp 5.2s default hook unless user picks 7.3s/10s.
+                    input
+                        .audio_guide_ref
+                        .as_ref()
+                        .and_then(|a| a.duration_secs)
+                        .filter(|&d| d > 0.8 && d <= 11.0)
+                        .map(|d| d.clamp(2.5, 10.5))
+                })
+                .or_else(|| {
                     effective_video_refs
                         .first()
                         .and_then(|v| v.duration_secs)
+                        .filter(|&d| d > 0.8)
                         .map(|d| d.clamp(2.5, 10.2))
                 })
                 .unwrap_or(5.0);
@@ -660,14 +680,21 @@ pub fn polish_prompt_deterministic(raw: &str, wants_video: bool, ref_count: usiz
 fn choose_video_workflow(
     lower: &str,
     pair_mode: VideoPairMode,
+    has_audio_guide: bool,
     refs: &mut Vec<MediaAsset>,
 ) -> WorkflowKind {
     match refs.len() {
         0 => WorkflowKind::MinimaxVideoT2VA,
         1 => {
-            // Single image -> FL2VA animates that exact frame unless user explicitly asks for character cast reference in a brand-new scene
-            if lower.contains("reference") || lower.contains("<picture 1>") || lower.contains("@1")
-            {
+            // Single image:
+            // - Lip-sync audio guides (`has_audio_guide`) animate the exact portrait (`FL2VA`) unless `<Picture 1>` / `reference` explicitly requests cast mode.
+            // - Without an audio guide, if the user places the person into a brand-new environment or action
+            //   (e.g. "put her surfing in Hawaii", "walking through a snowy Tokyo street"), automatically
+            //   switch to `Ref2VA` so frame 0 opens directly in the new scene instead of morphing out of the photo's room!
+            let explicit_ref_tag = lower.contains("reference")
+                || lower.contains("<picture 1>")
+                || lower.contains("@1");
+            if explicit_ref_tag || (!has_audio_guide && detect_new_scene_cast_intent(lower)) {
                 WorkflowKind::MinimaxVideoRef2VA
             } else {
                 WorkflowKind::MinimaxVideoFL2VA
@@ -710,6 +737,64 @@ fn aspect_from_dimensions(width: u32, height: u32) -> Option<AspectPreset> {
     }
 }
 
+fn detect_new_scene_cast_intent(lower: &str) -> bool {
+    let keep_exact_frame_cues = [
+        "keep the background",
+        "keep background",
+        "same background",
+        "same room",
+        "this frame",
+        "exact frame",
+        "camera slowly",
+        "camera pans",
+        "camera pushes",
+        "zoom in",
+        "zoom out",
+    ];
+    if keep_exact_frame_cues.iter().any(|c| lower.contains(c)) {
+        return false;
+    }
+    let new_scene_cues = [
+        "put her ",
+        "put him ",
+        "put them ",
+        "place her ",
+        "place him ",
+        "surfing",
+        "swimming",
+        "riding a ",
+        "driving a ",
+        "walking through ",
+        "walking down ",
+        "running through ",
+        "dancing in ",
+        "standing in ",
+        "sitting in ",
+        "on the beach",
+        "in space",
+        "on mars",
+        "in a forest",
+        "in a cafe",
+        "on a mountain",
+    ];
+    new_scene_cues.iter().any(|c| lower.contains(c))
+}
+
+/// Computes `32px`-snapped video dimensions preserving `src_w : src_h` aspect ratio
+/// at the target pixel area (`540p` = `522,240 px` balanced default, `768p` = `1,032,192 px` HD),
+/// preventing vertical or horizontal face stretching on `3:4` / `4:5` phone photos.
+pub fn fit_video_dimensions_to_source(src_w: u32, src_h: u32, wants_hd: bool) -> (u32, u32) {
+    let target_area: f64 = if wants_hd {
+        1344.0 * 768.0
+    } else {
+        960.0 * 544.0
+    };
+    let ratio = ((src_w as f64) / (src_h.max(1) as f64)).clamp(9.0 / 16.5, 16.5 / 9.0);
+    let raw_w = (target_area * ratio).sqrt().round() as u32;
+    let raw_h = (target_area / ratio).sqrt().round() as u32;
+    (snap_dim_32(raw_w), snap_dim_32(raw_h))
+}
+
 fn choose_dimensions(
     workflow: WorkflowKind,
     preset: AspectPreset,
@@ -720,6 +805,40 @@ fn choose_dimensions(
     // Auto-match source resolution for single/multi-ref image editing when aspect is Auto
     if workflow == WorkflowKind::MinimaxImageEdit && preset == AspectPreset::Auto {
         return (0, 0, "auto-matched <Picture 1> aspect".to_string());
+    }
+
+    let wants_hd_video = workflow.is_video()
+        && (lower.contains("720p")
+            || lower.contains("1080p")
+            || lower.contains("hd video")
+            || lower.contains("high res"));
+
+    // When `Aspect = Auto` on a reference-driven video (`FL2VA` or `<Video 1>` `Ref2VA`),
+    // preserve the exact source aspect ratio on a 32px grid (unless the prompt explicitly asked for 16:9 / 9:16 / 1:1).
+    let explicit_text_aspect = lower.contains("16:9")
+        || lower.contains("9:16")
+        || lower.contains("1:1")
+        || lower.contains("vertical")
+        || lower.contains("widescreen")
+        || lower.contains("square");
+
+    if preset == AspectPreset::Auto && !explicit_text_aspect {
+        if workflow == WorkflowKind::MinimaxVideoRef2VA
+            && let Some(v0) = video_refs.first()
+            && v0.width > 0
+            && v0.height > 0
+        {
+            let (sw, sh) = fit_video_dimensions_to_source(v0.width, v0.height, wants_hd_video);
+            return (sw, sh, format!("{sw}×{sh} (matched <Video 1> aspect)"));
+        }
+        if workflow == WorkflowKind::MinimaxVideoFL2VA
+            && let Some(r0) = refs.first()
+            && r0.width > 0
+            && r0.height > 0
+        {
+            let (sw, sh) = fit_video_dimensions_to_source(r0.width, r0.height, wants_hd_video);
+            return (sw, sh, format!("{sw}×{sh} (matched source aspect)"));
+        }
     }
 
     let effective_preset = if preset != AspectPreset::Auto {
@@ -737,12 +856,6 @@ fn choose_dimensions(
     } else {
         infer_aspect_from_text(lower)
     };
-
-    let wants_hd_video = workflow.is_video()
-        && (lower.contains("720p")
-            || lower.contains("1080p")
-            || lower.contains("hd video")
-            || lower.contains("high res"));
 
     let (w, h) = match (workflow, effective_preset) {
         (
@@ -895,6 +1008,10 @@ fn detect_depth_structure_intent(lower: &str) -> bool {
         || lower.contains("depth structure")
         || lower.contains("preserve depth")
         || lower.contains("moss control")
+        || lower.contains("same layout")
+        || lower.contains("keep the exact layout")
+        || lower.contains("turn this sketch")
+        || lower.contains("turn this wireframe")
 }
 
 fn detect_fast_stylized_draft_intent(lower: &str) -> bool {
@@ -1150,14 +1267,17 @@ mod tests {
                 .contains("coral-red highlighted region")
         );
 
-        // 7. Attached audio song guide in Auto mode routes straight to MinimaxVideoFL2VA lip-sync!
+        // 7. Attached audio song guide in Auto mode routes straight to MinimaxVideoFL2VA lip-sync,
+        //    preserving true 3:4 portrait aspect (`640x832`) instead of stretching to 9:16 (`544x960`)
+        //    and auto-matching short audio clip duration (`8.8s` -> `226` frames) when duration is Auto!
         let mut song_asset = dummy_asset("tiktok_song");
         song_asset.kind = "upload_audio".into();
         song_asset.mime_type = "audio/mpeg".into();
         song_asset.original_name = "song.mp3".into();
+        song_asset.duration_secs = Some(8.78);
         let mut portrait_asset = dummy_asset("portrait");
-        portrait_asset.width = 960;
-        portrait_asset.height = 1280;
+        portrait_asset.width = 1036;
+        portrait_asset.height = 1318;
 
         let p7_sing = director
             .plan(
@@ -1166,8 +1286,8 @@ mod tests {
                     raw_prompt: "Sing this song expressively towards the camera".into(),
                     mode: RequestedMode::Auto,
                     aspect: AspectPreset::Auto,
-                    requested_duration_secs: Some(5.0),
-                    explicit_refs: vec![portrait_asset],
+                    requested_duration_secs: None,
+                    explicit_refs: vec![portrait_asset.clone()],
                     explicit_video_refs: vec![],
                     explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
@@ -1179,9 +1299,34 @@ mod tests {
             )
             .await;
         assert_eq!(p7_sing.workflow, WorkflowKind::MinimaxVideoFL2VA);
-        assert_eq!((p7_sing.width, p7_sing.height), (544, 960));
+        assert_eq!((p7_sing.width, p7_sing.height), (640, 800));
+        assert_eq!(p7_sing.video_frames, 226);
         assert!(p7_sing.audio_guide_ref.is_some());
         assert!(p7_sing.notes.contains("anchored lip-sync audio guide"));
+
+        // 7b. Placing a single portrait into a brand-new environment ("surfing in Hawaii") without an audio guide
+        //     automatically routes to `Ref2VA` so frame 0 opens directly in the new scene!
+        let p7_new_scene = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "Put her surfing a giant wave in Hawaii at golden hour".into(),
+                    mode: RequestedMode::Video,
+                    aspect: AspectPreset::Auto,
+                    requested_duration_secs: None,
+                    explicit_refs: vec![portrait_asset],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
+                    highlight_guide_ref: None,
+                    audio_guide_ref: None,
+                    latest_thread_image: None,
+                    explicit_seed: Some(490),
+                    video_pair_mode: VideoPairMode::Auto,
+                },
+            )
+            .await;
+        assert_eq!(p7_new_scene.workflow, WorkflowKind::MinimaxVideoRef2VA);
+        assert!(p7_new_scene.final_prompt.contains("<Picture 1>"));
 
         // 8. Reference video + portrait photo routes to MinimaxVideoRef2VA, matching <Video 1>'s vertical aspect!
         let mut square_headshot = dummy_asset("my_headshot");

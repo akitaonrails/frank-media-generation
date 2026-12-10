@@ -1157,7 +1157,12 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                     <input type="hidden" name="thread_id" value=(thread_id.as_str())>
                     <input type="hidden" id="mode-input" name="mode" value="auto">
                     <input type="hidden" id="aspect-input" name="aspect" value="auto">
-                    <input type="hidden" id="duration-input" name="duration" value="5">
+                    <input
+                        type="hidden"
+                        id="duration-input"
+                        name="duration"
+                        value="auto"
+                    >
                     <input type="hidden" id="ref-ids-input" name="ref_ids" value="">
                     <input type="hidden" id="video-ids-input" name="video_ids" value="">
                     <input
@@ -1270,8 +1275,9 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                                 id="duration-pill-group"
                                 class="hidden flex items-center gap-1 rounded-xl border border-emerald-400/20 bg-emerald-950/30 p-0.5"
                             >
+                                duration_pill(val: "auto", label: "Auto", active: true)
                                 duration_pill(val: "3.75", label: "3.8s", active: false)
-                                duration_pill(val: "5", label: "5.2s", active: true)
+                                duration_pill(val: "5", label: "5.2s", active: false)
                                 duration_pill(val: "7.3", label: "7.3s", active: false)
                                 duration_pill(val: "10.1", label: "10s", active: false)
                             </div>

@@ -934,6 +934,7 @@ impl MediaOrchestrator {
                 &generated.mime_type,
                 &generated.filename,
                 plan.workflow.is_video(),
+                (plan.width, plan.height),
                 plan.duration_secs,
             )
             .await?;
@@ -1089,6 +1090,7 @@ impl MediaOrchestrator {
         mime_type: &str,
         remote_filename: &str,
         is_video: bool,
+        (planned_width, planned_height): (u32, u32),
         duration_secs: Option<f64>,
     ) -> Result<MediaAsset> {
         let outputs_dir = self.cfg.media_dir.join("outputs");
@@ -1120,9 +1122,14 @@ impl MediaOrchestrator {
         let (width, height) = if !is_video {
             image::load_from_memory(bytes)
                 .map(|img| (img.width(), img.height()))
-                .unwrap_or((0, 0))
+                .unwrap_or((planned_width, planned_height))
         } else {
-            (1344, 768)
+            let probed = probe_video_file(&full_path);
+            if probed.width > 0 && probed.height > 0 {
+                (probed.width, probed.height)
+            } else {
+                (planned_width.max(544), planned_height.max(544))
+            }
         };
 
         let asset = MediaAsset {
@@ -1271,6 +1278,30 @@ pub struct VideoProbeMeta {
     pub height: u32,
     pub duration_secs: Option<f64>,
     pub has_audio: bool,
+}
+
+/// Reads audio file duration in seconds via `ffprobe` when available.
+pub fn probe_audio_duration_secs(path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|&d| d.is_finite() && d > 0.0)
 }
 
 /// Inspects a video file via `ffprobe` (present in the container and standard Linux installs)

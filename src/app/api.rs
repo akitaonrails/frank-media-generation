@@ -21,7 +21,8 @@ use crate::{
     db::MediaAsset,
     director::{AspectPreset, RequestedMode, VideoPairMode},
     orchestrator::{
-        GpuStatusSnapshot, MediaOrchestrator, SubmitGenerationRequest, probe_video_file,
+        GpuStatusSnapshot, MediaOrchestrator, SubmitGenerationRequest, probe_audio_duration_secs,
+        probe_video_file,
     },
 };
 
@@ -110,7 +111,11 @@ pub(crate) async fn save_uploaded_media_bytes(
     } else {
         let decoded = image::load_from_memory(bytes)
             .map_err(|_| format!("Unsupported or corrupted image: {orig_name}"))?;
-        (decoded.width(), decoded.height())
+        if exif_orientation_swaps_axes(bytes) {
+            (decoded.height(), decoded.width())
+        } else {
+            (decoded.width(), decoded.height())
+        }
     };
 
     let mut hasher = Sha256::new();
@@ -150,6 +155,8 @@ pub(crate) async fn save_uploaded_media_bytes(
             height = meta.height;
         }
         meta.duration_secs
+    } else if is_audio {
+        probe_audio_duration_secs(&full_path)
     } else {
         None
     };
@@ -520,4 +527,116 @@ fn sanitize_filename(name: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
         .take(64)
         .collect()
+}
+
+/// Checks JPEG APP1 EXIF IFD0 `Orientation` (`0x0112`) for 90°/270° rotated phone photos
+/// (`Orientation` in `5..=8`), matching ComfyUI `LoadImage`'s `ImageOps.exif_transpose`.
+pub fn exif_orientation_swaps_axes(bytes: &[u8]) -> bool {
+    // Must start with JPEG SOI `FF D8`
+    if bytes.len() < 16 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        let marker = bytes[pos + 1];
+        // SOS or EOI -> end of metadata headers
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // Standalone markers without length
+        if marker == 0xFF {
+            pos += 1;
+            continue;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            pos += 2;
+            continue;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
+            break;
+        }
+        if marker == 0xE1 && seg_len >= 16 {
+            let seg = &bytes[pos + 4..pos + 2 + seg_len];
+            if seg.starts_with(b"Exif\0\0") {
+                let tiff = &seg[6..];
+                if let Some(orient) = parse_tiff_orientation(tiff) {
+                    return (5..=8).contains(&orient);
+                }
+            }
+        }
+        pos += 2 + seg_len;
+    }
+    false
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 14 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let rd16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    if rd16(2)? != 42 {
+        return None;
+    }
+    let ifd0_off = rd32(4)? as usize;
+    let count = rd16(ifd0_off)? as usize;
+    let entries_base = ifd0_off.checked_add(2)?;
+    for i in 0..count.min(64) {
+        let e_off = entries_base.checked_add(i * 12)?;
+        if rd16(e_off)? == 0x0112 {
+            return rd16(e_off + 8);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exif_orientation_detects_rotated_phone_jpegs() {
+        // Minimal JPEG header + APP1 Exif Little-Endian (`II`) with Orientation=6 (90° CW)
+        let mut jpg_rot90 = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE1, 0x00, 0x22, // APP1 len=34
+            b'E', b'x', b'i', b'f', 0, 0, // Exif\0\0
+            b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // TIFF LE, IFD0 @ 8
+            0x01, 0x00, // 1 IFD entry
+            0x12, 0x01, // Tag 0x0112 (Orientation)
+            0x03, 0x00, // Type SHORT (3)
+            0x01, 0x00, 0x00, 0x00, // Count 1
+            0x06, 0x00, 0x00, 0x00, // Value = 6 (90° CW -> swaps axes!)
+            0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+            0xFF, 0xD9, // EOI
+        ];
+        assert!(exif_orientation_swaps_axes(&jpg_rot90));
+
+        // Change Orientation value from 6 to 1 (upright -> does NOT swap axes)
+        jpg_rot90[30] = 0x01;
+        assert!(!exif_orientation_swaps_axes(&jpg_rot90));
+    }
 }
