@@ -79,7 +79,13 @@ impl MediaAsset {
     }
 
     pub fn is_video(&self) -> bool {
-        self.kind == "generated_video" || self.mime_type.starts_with("video/")
+        self.kind == "generated_video"
+            || self.kind == "upload_video"
+            || self.mime_type.starts_with("video/")
+    }
+
+    pub fn is_uploaded_video(&self) -> bool {
+        self.kind == "upload_video"
     }
 
     pub fn is_audio(&self) -> bool {
@@ -258,6 +264,18 @@ impl Db {
             return Ok(first);
         }
         self.create_thread("Studio Session")
+    }
+
+    pub fn find_or_create_thread_by_title(&self, title: &str) -> Result<ThreadSummary> {
+        let wanted = title.trim();
+        let existing = self.list_threads()?;
+        if let Some(found) = existing
+            .into_iter()
+            .find(|t| t.title.eq_ignore_ascii_case(wanted))
+        {
+            return Ok(found);
+        }
+        self.create_thread(wanted)
     }
 
     pub fn create_thread(&self, title: &str) -> Result<ThreadSummary> {
@@ -790,6 +808,22 @@ impl Db {
             .list_messages(&tid)?
             .into_iter()
             .find(|m| m.id == message_id))
+    }
+
+    pub fn get_message_by_job_id(&self, job_id: &str) -> Result<Option<ChatMessage>> {
+        let msg_id: Option<String> = {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            conn.query_row(
+                "SELECT id FROM messages WHERE job_id = ?1 AND role = 'assistant' LIMIT 1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(id) = msg_id else {
+            return Ok(None);
+        };
+        self.get_message(&id)
     }
 
     fn map_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaAsset> {

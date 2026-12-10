@@ -154,6 +154,14 @@ impl ComfyClient {
             "audio/mp4"
         } else if lower_name.ends_with(".flac") {
             "audio/flac"
+        } else if lower_name.ends_with(".mp4") {
+            "video/mp4"
+        } else if lower_name.ends_with(".webm") {
+            "video/webm"
+        } else if lower_name.ends_with(".mov") {
+            "video/quicktime"
+        } else if lower_name.ends_with(".mkv") {
+            "video/x-matroska"
         } else {
             "image/png"
         };
@@ -552,6 +560,10 @@ fn describe_node_stage(class_type: Option<&str>, node_id: &str) -> (ComfyStageKi
             ComfyStageKind::LoadingOrEncoding,
             "Anchoring song & lip-sync audio guide on GPU…",
         ),
+        Some("VHS_LoadVideo" | "LoadVideo") => (
+            ComfyStageKind::LoadingOrEncoding,
+            "Decoding reference video clip frames (24fps)…",
+        ),
         Some("DepthAnythingV2Preprocessor" | "MOSSImageControl") => (
             ComfyStageKind::LoadingOrEncoding,
             "Extracting depth structure control map…",
@@ -601,6 +613,10 @@ fn describe_node_stage(class_type: Option<&str>, node_id: &str) -> (ComfyStageKi
             "11" | "120" => (
                 ComfyStageKind::LoadingOrEncoding,
                 "Anchoring song & lip-sync audio guide on GPU…",
+            ),
+            "130" | "131" | "132" => (
+                ComfyStageKind::LoadingOrEncoding,
+                "Decoding reference video clip frames (24fps)…",
             ),
             "16" => (
                 ComfyStageKind::LoadingOrEncoding,
@@ -846,6 +862,7 @@ mod tests {
             seed: 42,
             steps: 10,
             uploaded_images: vec!["ref0.png".to_string()],
+            uploaded_videos: vec![],
             uploaded_audio: None,
             video_frames: 124,
             filename_prefix: "frank_test".to_string(),

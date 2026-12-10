@@ -95,18 +95,44 @@ pub fn frames_to_seconds(frames: u32) -> f64 {
     (frames as f64) / 24.0
 }
 
-/// Normalize user references (`@1`, `#1`, `img 1`, `image 1`, `ref 1`, `picture 1`)
-/// to 1-based `<Picture K>` tags expected by MiniMax H3 Qwen3-VL conditioning.
+/// Normalize user references (`@1`, `image 1`, `picture 1` -> `<Picture K>`,
+/// and `@video1`, `@vid1`, `video 1`, `clip 1` -> `<Video K>`) for MiniMax H3 Qwen3-VL conditioning.
 pub fn normalize_picture_tags(prompt: &str, ref_count: usize) -> String {
-    if ref_count == 0 {
+    normalize_video_and_picture_tags(prompt, ref_count, &[])
+}
+
+pub fn normalize_video_and_picture_tags(
+    prompt: &str,
+    pic_count: usize,
+    video_has_audio: &[bool],
+) -> String {
+    let vid_count = video_has_audio.len();
+    if pic_count == 0 && vid_count == 0 {
         return prompt.trim().to_string();
     }
 
     let mut out = prompt.trim().to_string();
 
-    // Replace shorthand tokens `@K`, `ref K`, `img K`, `image K`, `picture K` (case-insensitive)
+    // Normalize video shorthand tokens first (`@video1`, `@vid1`, `video #1`, `video 1`, `clip 1`)
+    for v in (1..=vid_count).rev() {
+        let vtag = format!("<Video {v}>");
+        let vpatterns = [
+            format!("@video{v}"),
+            format!("@vid{v}"),
+            format!("@clip{v}"),
+            format!("video #{v}"),
+            format!("video {v}"),
+            format!("clip #{v}"),
+            format!("clip {v}"),
+        ];
+        for pat in vpatterns {
+            out = replace_case_insensitive_outside_tags(&out, &pat, &vtag);
+        }
+    }
+
+    // Replace image shorthand tokens `@K`, `ref K`, `img K`, `image K`, `picture K` (case-insensitive)
     // from largest K down to 1 so `@10` isn't partially matched by `@1`.
-    for k in (1..=ref_count).rev() {
+    for k in (1..=pic_count).rev() {
         let tag = format!("<Picture {k}>");
         let patterns = [
             format!("@img{k}"),
@@ -117,6 +143,7 @@ pub fn normalize_picture_tags(prompt: &str, ref_count: usize) -> String {
             format!("image {k}"),
             format!("img {k}"),
             format!("ref {k}"),
+            format!("photo {k}"),
             format!("picture {k}"),
         ];
         for pat in patterns {
@@ -124,13 +151,34 @@ pub fn normalize_picture_tags(prompt: &str, ref_count: usize) -> String {
         }
     }
 
-    // Ensure at least `<Picture 1>` (and multi-ref anchors if omitted) appear so conditioning binds cleanly.
-    let any_tag_present = (1..=ref_count).any(|k| out.contains(&format!("<Picture {k}>")));
-    if !any_tag_present {
-        if ref_count == 1 {
+    let any_pic_present = (1..=pic_count).any(|k| out.contains(&format!("<Picture {k}>")));
+    let any_vid_present = (1..=vid_count).any(|v| out.contains(&format!("<Video {v}>")));
+
+    if vid_count > 0 && pic_count > 0 && (!any_pic_present || !any_vid_present) {
+        let pic_list: Vec<String> = (1..=pic_count).map(|k| format!("<Picture {k}>")).collect();
+        let vid_desc: Vec<String> = (1..=vid_count)
+            .map(|v| {
+                if video_has_audio.get(v - 1).copied().unwrap_or(false) {
+                    let audio_ord = video_has_audio[..v].iter().filter(|&&b| b).count();
+                    format!("<Video {v}> (with <Audio {audio_ord}>)")
+                } else {
+                    format!("<Video {v}>")
+                }
+            })
+            .collect();
+        out = format!(
+            "Using {} for subject identity and {} as the motion and scene reference: {out}",
+            pic_list.join(", "),
+            vid_desc.join(", ")
+        );
+    } else if vid_count > 0 && !any_vid_present {
+        let vid_list: Vec<String> = (1..=vid_count).map(|v| format!("<Video {v}>")).collect();
+        out = format!("Using reference video {}: {out}", vid_list.join(", "));
+    } else if pic_count > 0 && !any_pic_present {
+        if pic_count == 1 {
             out = format!("Using <Picture 1> as the reference image: {out}");
         } else {
-            let list: Vec<String> = (1..=ref_count).map(|k| format!("<Picture {k}>")).collect();
+            let list: Vec<String> = (1..=pic_count).map(|k| format!("<Picture {k}>")).collect();
             out = format!("Using reference images {}: {out}", list.join(", "));
         }
     }
@@ -202,6 +250,12 @@ fn replace_case_insensitive_outside_tags(
     result
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedRefVideo {
+    pub filename: String,
+    pub has_audio: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkflowSpec {
     pub kind: WorkflowKind,
@@ -214,6 +268,8 @@ pub struct WorkflowSpec {
     pub steps: u32,
     /// Uploaded filenames returned by ComfyUI `POST /upload/image`.
     pub uploaded_images: Vec<String>,
+    /// Optional uploaded reference video clips (`0..=3`) for `MiniMaxH3ReferenceToVideo` actor/motion transfer.
+    pub uploaded_videos: Vec<UploadedRefVideo>,
     /// Optional uploaded reference song / voice audio filename for MiniMax H3 lip-sync (`LoadAudio` + `MiniMaxH3AddGuide`).
     pub uploaded_audio: Option<String>,
     /// Video frame count (`17*k + 5`), ignored for still-image workflows.
@@ -378,10 +434,11 @@ pub fn build_api_prompt(spec: &WorkflowSpec) -> Result<Value> {
             )?;
         }
         WorkflowKind::MinimaxVideoRef2VA => {
-            let n = spec.uploaded_images.len();
+            let n_imgs = spec.uploaded_images.len();
+            let n_vids = spec.uploaded_videos.len();
             ensure!(
-                (1..=9).contains(&n),
-                "minimax_video_ref2va requires 1..=9 reference images, got {n}"
+                n_imgs <= 9 && n_vids <= 3 && (n_imgs + n_vids) >= 1,
+                "minimax_video_ref2va requires 1..=9 reference images and/or 1..=3 reference videos (got {n_imgs} images, {n_vids} videos)"
             );
             let w = snap_dim_32(spec.width);
             let h = snap_dim_32(spec.height);
@@ -389,6 +446,8 @@ pub fn build_api_prompt(spec: &WorkflowSpec) -> Result<Value> {
 
             prune_load_image_nodes(&mut graph);
             prune_prefixed_inputs(&mut graph, "10", "ref_images.ref_image_")?;
+            prune_prefixed_inputs(&mut graph, "10", "ref_videos.ref_video_")?;
+            prune_prefixed_inputs(&mut graph, "10", "ref_video_audios.ref_video_audio_")?;
 
             set_input(&mut graph, "10", "prompt", json!(spec.prompt))?;
             set_input(&mut graph, "10", "width", json!(w))?;
@@ -409,6 +468,24 @@ pub fn build_api_prompt(spec: &WorkflowSpec) -> Result<Value> {
                 insert_load_image_node(&mut graph, &load_id, filename)?;
                 let input_key = format!("ref_images.ref_image_{k}");
                 set_input(&mut graph, "10", &input_key, json!([load_id, 0]))?;
+            }
+
+            for (v, vid) in spec.uploaded_videos.iter().enumerate() {
+                let vid_node_id = (130 + v).to_string();
+                insert_vhs_load_video_node(
+                    &mut graph,
+                    &vid_node_id,
+                    &vid.filename,
+                    w,
+                    h,
+                    spec.video_frames,
+                )?;
+                let vkey = format!("ref_videos.ref_video_{v}");
+                set_input(&mut graph, "10", &vkey, json!([vid_node_id, 0]))?;
+                if vid.has_audio {
+                    let akey = format!("ref_video_audios.ref_video_audio_{v}");
+                    set_input(&mut graph, "10", &akey, json!([vid_node_id, 2]))?;
+                }
             }
         }
     }
@@ -521,11 +598,41 @@ fn prune_load_image_nodes(graph: &mut Value) {
             let is_load = node
                 .get("class_type")
                 .and_then(Value::as_str)
-                .map(|s| s == "LoadImage")
+                .map(|s| s == "LoadImage" || s == "VHS_LoadVideo")
                 .unwrap_or(false);
             !(is_100_plus && is_load)
         });
     }
+}
+
+fn insert_vhs_load_video_node(
+    graph: &mut Value,
+    node_id: &str,
+    filename: &str,
+    width: u32,
+    height: u32,
+    frame_load_cap: u32,
+) -> Result<()> {
+    let Some(obj) = graph.as_object_mut() else {
+        bail!("workflow root is not an object");
+    };
+    obj.insert(
+        node_id.to_string(),
+        json!({
+            "class_type": "VHS_LoadVideo",
+            "inputs": {
+                "video": filename,
+                "force_rate": 24.0,
+                "custom_width": width,
+                "custom_height": height,
+                "frame_load_cap": frame_load_cap,
+                "skip_first_frames": 0,
+                "select_every_nth": 1,
+                "format": "H3"
+            }
+        }),
+    );
+    Ok(())
 }
 
 fn insert_load_image_node(graph: &mut Value, node_id: &str, filename: &str) -> Result<()> {
@@ -579,6 +686,7 @@ mod tests {
             seed: 777,
             steps: 10,
             uploaded_images: files,
+            uploaded_videos: vec![],
             uploaded_audio: None,
             video_frames: 0,
             filename_prefix: "test_edit".to_string(),
@@ -623,6 +731,7 @@ mod tests {
             seed: 99,
             steps: 8,
             uploaded_images: vec!["start.png".into()],
+            uploaded_videos: vec![],
             uploaded_audio: None,
             video_frames: 124,
             filename_prefix: "fl1".into(),
@@ -654,6 +763,7 @@ mod tests {
                 seed: 1,
                 steps: 8,
                 uploaded_images: vec![],
+                uploaded_videos: vec![],
                 uploaded_audio: None,
                 video_frames: 0,
                 filename_prefix: "m1".into(),
@@ -667,6 +777,7 @@ mod tests {
                 seed: 2,
                 steps: 8,
                 uploaded_images: vec!["depth.png".into()],
+                uploaded_videos: vec![],
                 uploaded_audio: None,
                 video_frames: 0,
                 filename_prefix: "m2".into(),
@@ -680,6 +791,7 @@ mod tests {
                 seed: 3,
                 steps: 10,
                 uploaded_images: vec![],
+                uploaded_videos: vec![],
                 uploaded_audio: None,
                 video_frames: 0,
                 filename_prefix: "m3".into(),
@@ -693,6 +805,7 @@ mod tests {
                 seed: 4,
                 steps: 8,
                 uploaded_images: vec![],
+                uploaded_videos: vec![],
                 uploaded_audio: None,
                 video_frames: 124,
                 filename_prefix: "m4".into(),
@@ -706,6 +819,7 @@ mod tests {
                 seed: 5,
                 steps: 8,
                 uploaded_images: vec!["a.png".into(), "b.png".into()],
+                uploaded_videos: vec![],
                 uploaded_audio: None,
                 video_frames: 90,
                 filename_prefix: "m5".into(),
@@ -733,6 +847,7 @@ mod tests {
             seed: 2026,
             steps: 8,
             uploaded_images: vec!["portrait.jpg".into()],
+            uploaded_videos: vec![],
             uploaded_audio: Some("vocal_clip.mp3".into()),
             video_frames: 124,
             filename_prefix: "sing_test".into(),
@@ -752,6 +867,77 @@ mod tests {
         assert!(
             g.get("26").is_none(),
             "VAEDecodeAudio must be pruned when muxing reference audio directly"
+        );
+    }
+
+    #[test]
+    fn ref2va_actor_transfer_wires_picture_and_vhs_load_video_h3() {
+        let prompt = normalize_video_and_picture_tags(
+            "Replace the actor's face in the clip with my photo",
+            1,
+            &[true, false],
+        );
+        assert!(prompt.contains("<Picture 1>"));
+        assert!(prompt.contains("<Video 1>"));
+        assert!(prompt.contains("<Audio 1>"));
+        assert!(prompt.contains("<Video 2>"));
+
+        let spec = WorkflowSpec {
+            kind: WorkflowKind::MinimaxVideoRef2VA,
+            prompt,
+            negative_prompt: String::new(),
+            width: 544,
+            height: 960,
+            seed: 404,
+            steps: 8,
+            uploaded_images: vec!["my_portrait.jpg".into()],
+            uploaded_videos: vec![
+                UploadedRefVideo {
+                    filename: "actor_scene.mp4".into(),
+                    has_audio: true,
+                },
+                UploadedRefVideo {
+                    filename: "silent_dance.mp4".into(),
+                    has_audio: false,
+                },
+            ],
+            uploaded_audio: None,
+            video_frames: 124,
+            filename_prefix: "actor_swap".into(),
+        };
+        let g = build_api_prompt(&spec).unwrap();
+        assert_eq!(g["100"]["class_type"], "LoadImage");
+        assert_eq!(g["100"]["inputs"]["image"], "my_portrait.jpg");
+        assert_eq!(
+            g["10"]["inputs"]["ref_images.ref_image_0"],
+            json!(["100", 0])
+        );
+
+        assert_eq!(g["130"]["class_type"], "VHS_LoadVideo");
+        assert_eq!(g["130"]["inputs"]["video"], "actor_scene.mp4");
+        assert_eq!(g["130"]["inputs"]["format"], "H3");
+        assert_eq!(g["130"]["inputs"]["custom_width"], 544);
+        assert_eq!(g["130"]["inputs"]["custom_height"], 960);
+        assert_eq!(g["130"]["inputs"]["frame_load_cap"], 124);
+        assert_eq!(
+            g["10"]["inputs"]["ref_videos.ref_video_0"],
+            json!(["130", 0])
+        );
+        assert_eq!(
+            g["10"]["inputs"]["ref_video_audios.ref_video_audio_0"],
+            json!(["130", 2])
+        );
+
+        // Second silent clip must NOT wire output 2 (`audio`) so VHS lazy_get_audio never errors
+        assert_eq!(g["131"]["class_type"], "VHS_LoadVideo");
+        assert_eq!(
+            g["10"]["inputs"]["ref_videos.ref_video_1"],
+            json!(["131", 0])
+        );
+        assert!(
+            g["10"]["inputs"]
+                .get("ref_video_audios.ref_video_audio_1")
+                .is_none()
         );
     }
 }

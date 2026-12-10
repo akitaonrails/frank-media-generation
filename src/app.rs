@@ -1,4 +1,5 @@
 pub mod api;
+pub mod api_v1;
 
 use std::sync::Arc;
 
@@ -622,7 +623,13 @@ async fn user_turn_bubble(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
     let visual_refs: Vec<MediaAsset> = msg
         .reference_assets
         .iter()
-        .filter(|a| !a.is_audio())
+        .filter(|a| !a.is_audio() && !a.is_video())
+        .cloned()
+        .collect();
+    let video_refs: Vec<MediaAsset> = msg
+        .reference_assets
+        .iter()
+        .filter(|a| a.is_video())
         .cloned()
         .collect();
     let audio_refs: Vec<MediaAsset> = msg
@@ -631,7 +638,7 @@ async fn user_turn_bubble(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
         .filter(|a| a.is_audio())
         .cloned()
         .collect();
-    let has_any_refs = !visual_refs.is_empty() || !audio_refs.is_empty();
+    let has_any_refs = !visual_refs.is_empty() || !video_refs.is_empty() || !audio_refs.is_empty();
 
     Ok(view! {
         <div class="flex justify-end">
@@ -658,6 +665,24 @@ async fn user_turn_bubble(cx: &Cx, msg: ChatMessage) -> Result<impl View> {
                                     "<Picture "
                                     (idx + 1)
                                     ">"
+                                </span>
+                            </a>
+                        }
+                        for (vidx, vid) in video_refs.iter().enumerate() {
+                            <a
+                                href=(vid.public_url())
+                                target="_blank"
+                                rel="noopener"
+                                class="inline-flex items-center gap-2 rounded-xl border border-sky-400/30 bg-sky-950/40 px-3 py-2 text-xs text-sky-200 hover:border-sky-400/50 hover:bg-sky-950/60 transition"
+                            >
+                                icon(data: icons::FILM, size: 15)
+                                <span class="font-semibold text-sky-300">
+                                    "<Video "
+                                    (vidx + 1)
+                                    ">"
+                                </span>
+                                <span class="max-w-[140px] truncate text-zinc-300">
+                                    (vid.original_name.as_str())
                                 </span>
                             </a>
                         }
@@ -1134,6 +1159,7 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                     <input type="hidden" id="aspect-input" name="aspect" value="auto">
                     <input type="hidden" id="duration-input" name="duration" value="5">
                     <input type="hidden" id="ref-ids-input" name="ref_ids" value="">
+                    <input type="hidden" id="video-ids-input" name="video_ids" value="">
                     <input
                         type="hidden"
                         id="highlight-guide-input"
@@ -1148,7 +1174,7 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         value="start_end"
                     >
 
-                    // Uploaded / Selected Reference Tray (1..16 images + optional audio guide)
+                    // Uploaded / Selected Reference Tray (1..16 images, 0..3 videos, optional audio guide)
                     <div id="ref-tray" class="hidden flex flex-wrap gap-2 pb-1"></div>
                     <div id="upload-status" class="hidden"></div>
 
@@ -1159,14 +1185,14 @@ async fn composer_bar(cx: &Cx, thread_id: String) -> Result<impl View> {
                         <input
                             id="file-picker"
                             type="file"
-                            accept="image/png,image/jpeg,image/webp,audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/flac,.mp3,.wav,.ogg,.m4a,.flac"
+                            accept="image/png,image/jpeg,image/webp,audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/flac,video/mp4,video/webm,video/quicktime,.mp3,.wav,.ogg,.m4a,.flac,.mp4,.webm,.mov"
                             multiple=(true)
                             class="hidden"
                         >
                         <button
                             type="button"
                             data-picker-trigger="true"
-                            title="Attach reference images or a song/voice clip (or drag & drop / Ctrl+V paste)"
+                            title="Attach reference images, a song/voice clip, or a reference video (or drag & drop / Ctrl+V paste)"
                             class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-800/80 text-zinc-300 hover:border-amber-400/40 hover:text-amber-200 transition"
                         >
                             icon(data: icons::IMAGE_PLUS, size: 18)

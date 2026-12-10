@@ -146,11 +146,17 @@ async fn spawn_fake_comfy_server() -> (String, Arc<Mutex<MockComfyState>>) {
                         ("200 OK", "application/json", b"{}".to_vec())
                     }
                     ("POST", "/upload/image") => {
-                        let is_mp3 = String::from_utf8_lossy(&body_bytes).contains(".mp3");
+                        let lossy = String::from_utf8_lossy(&body_bytes);
+                        let ext = if lossy.contains(".mp3") {
+                            "mp3"
+                        } else if lossy.contains(".mp4") {
+                            "mp4"
+                        } else {
+                            "png"
+                        };
                         let idx = {
                             let mut guard = st.lock().unwrap();
                             let idx = guard.uploaded_files.len() + 1;
-                            let ext = if is_mp3 { "mp3" } else { "png" };
                             let name = format!("comfy_uploaded_{idx}.{ext}");
                             guard.uploaded_files.push(name.clone());
                             name
@@ -348,6 +354,7 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             aspect: AspectPreset::Auto,
             duration_secs: None,
             reference_asset_ids: vec![ref1_id.clone(), ref2_id],
+            reference_video_asset_ids: vec![],
             highlight_guide_asset_id: None,
             audio_guide_asset_id: None,
             explicit_seed: Some(12345),
@@ -392,6 +399,7 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             aspect: AspectPreset::Auto,
             duration_secs: Some(5.0),
             reference_asset_ids: vec![],
+            reference_video_asset_ids: vec![],
             highlight_guide_asset_id: None,
             audio_guide_asset_id: None,
             explicit_seed: Some(54321),
@@ -480,7 +488,8 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
             mode: RequestedMode::Auto,
             aspect: AspectPreset::Portrait9x16,
             duration_secs: Some(5.0),
-            reference_asset_ids: vec![ref1_id],
+            reference_asset_ids: vec![ref1_id.clone()],
+            reference_video_asset_ids: vec![],
             highlight_guide_asset_id: None,
             audio_guide_asset_id: Some(song_id),
             explicit_seed: Some(98765),
@@ -495,11 +504,167 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
     }
     assert_eq!(srx.borrow().phase, JobPhase::Completed);
 
-    // Verify ComfyUI received 3 prompts (1st: 2-ref Image Edit; 2nd: FL2VA video; 3rd: FL2VA + MiniMaxH3AddGuide lip-sync)
-    // AND received `/free` when switching from minimax-image stack to minimax video stack!
+    // 7. Test LLM / Agent `/llms.txt`, `/api/v1/openapi.json`, `/api/v1/status`,
+    //    synchronous `POST /api/v1/generations` (`wait: true` + inline base64), and
+    //    reference-video actor transfer (`<Picture 1>` + `<Video 1>`) via `/api/v1/generations`!
+    let llms_guide = client
+        .get(format!("{base}/llms.txt"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(llms_guide.contains("/api/v1/generations"));
+    assert!(llms_guide.contains("<Picture 1>"));
+    assert!(llms_guide.contains("<Video 1>"));
+
+    let openapi_json: Value = client
+        .get(format!("{base}/api/v1/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(openapi_json["openapi"], "3.1.0");
+    assert!(openapi_json["paths"].get("/api/v1/generations").is_some());
+
+    let status_json: Value = client
+        .get(format!("{base}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(
+        status_json["capabilities"]["supports_reference_video_actor_transfer"],
+        true
+    );
+
+    // Encode tiny PNG as base64 for single-call synchronous `POST /api/v1/generations`
+    let png_data_uri = {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in png_bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let t = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((t >> 18) & 0x3F) as usize] as char);
+            b64.push(TABLE[((t >> 12) & 0x3F) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((t >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(t & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        format!("data:image/png;base64,{b64}")
+    };
+
+    let sync_api_gen: Value = client
+        .post(format!("{base}/api/v1/generations"))
+        .json(&json!({
+            "prompt": "Studio portrait of <Picture 1> in dramatic rim lighting",
+            "mode": "best_image",
+            "reference_images": [
+                { "filename": "inline_face.png", "data_base64": png_data_uri }
+            ],
+            "wait": true,
+            "wait_timeout_secs": 30
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_api_gen["ok"], true);
+    assert_eq!(sync_api_gen["status"], "completed");
+    assert!(
+        sync_api_gen["output"]["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("/media/outputs/"))
+    );
+
+    // Upload a synthetic MP4 with an `mp4a` audio atom and submit `<Picture 1>` + `<Video 1>` actor swap via `/api/v1/generations`!
+    let mp4_with_audio = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isommp4a".to_vec();
+    let vid_up_form = reqwest::multipart::Form::new().part(
+        "files",
+        reqwest::multipart::Part::bytes(mp4_with_audio)
+            .file_name("actor_scene.mp4")
+            .mime_str("video/mp4")
+            .unwrap(),
+    );
+    let vid_up_json: Value = client
+        .post(format!("{base}/api/upload"))
+        .multipart(vid_up_form)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vid_dto = &vid_up_json["assets"].as_array().unwrap()[0];
+    assert_eq!(vid_dto["kind"], "upload_video");
+    let ref_vid_id = vid_dto["id"].as_str().unwrap().to_string();
+
+    let swap_api_gen: Value = client
+        .post(format!("{base}/api/v1/generations"))
+        .json(&json!({
+            "prompt": "Change the actor's face in the clip to my photo",
+            "reference_image_ids": [ref1_id],
+            "reference_video_ids": [ref_vid_id],
+            "wait": true,
+            "wait_timeout_secs": 30
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(swap_api_gen["status"], "completed");
+    let swap_job_id = swap_api_gen["job_id"].as_str().unwrap();
+
+    // Verify `GET /api/v1/jobs/{job_id}` returns the completed job and asset metadata
+    let polled_job: Value = client
+        .get(format!("{base}/api/v1/jobs/{swap_job_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(polled_job["status"], "completed");
+    assert_eq!(polled_job["percent"], 100);
+
+    // Verify ComfyUI received all 5 prompts including `VHS_LoadVideo` (format: "H3") -> `MiniMaxH3ReferenceToVideo`!
     {
         let st = comfy_state.lock().unwrap();
-        assert_eq!(st.submitted_prompts.len(), 3);
+        assert_eq!(st.submitted_prompts.len(), 5);
         assert!(
             st.free_calls >= 1,
             "expected POST /free when switching stacks"
@@ -526,11 +691,26 @@ async fn end_to_end_headless_comfy_pipeline_and_topcoat_routes() {
                 && g["90"]["inputs"]["audio"] == json!(["120", 0])
                 && g.get("26").is_none()
         });
+        let has_actor_swap_ref2va = st.submitted_prompts.values().any(|g| {
+            g["10"]["class_type"] == "MiniMaxH3ReferenceToVideo"
+                && g["10"]["inputs"]["ref_images.ref_image_0"] == json!(["100", 0])
+                && g["10"]["inputs"]["ref_videos.ref_video_0"] == json!(["130", 0])
+                && g["10"]["inputs"]["ref_video_audios.ref_video_audio_0"] == json!(["130", 2])
+                && g["130"]["class_type"] == "VHS_LoadVideo"
+                && g["130"]["inputs"]["format"] == "H3"
+                && g["130"]["inputs"]["video"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with(".mp4"))
+        });
         assert!(has_2ref_edit, "missing 2-ref edit graph");
         assert!(has_fl2va, "missing fl2va video graph");
         assert!(
             has_lipsync_fl2va,
             "missing lip-sync MiniMaxH3AddGuide graph"
+        );
+        assert!(
+            has_actor_swap_ref2va,
+            "missing actor-swap VHS_LoadVideo + MiniMaxH3ReferenceToVideo graph"
         );
     }
 

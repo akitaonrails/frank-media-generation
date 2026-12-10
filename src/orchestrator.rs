@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -20,7 +21,7 @@ use crate::{
     director::{AiDirector, AspectPreset, DirectorInput, RequestedMode, VideoPairMode},
     docker_ctl::{DockerController, VramReading, read_amd_vram},
     mock_backend::run_mock_generation,
-    workflows::WorkflowSpec,
+    workflows::{UploadedRefVideo, WorkflowKind, WorkflowSpec},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +89,7 @@ pub struct SubmitGenerationRequest {
     pub aspect: AspectPreset,
     pub duration_secs: Option<f64>,
     pub reference_asset_ids: Vec<String>,
+    pub reference_video_asset_ids: Vec<String>,
     pub highlight_guide_asset_id: Option<String>,
     pub audio_guide_asset_id: Option<String>,
     pub explicit_seed: Option<u64>,
@@ -215,6 +217,71 @@ impl MediaOrchestrator {
             .map(|tx| tx.subscribe())
     }
 
+    /// Returns either the live in-memory `JobSnapshot` or reconstructs a terminal/persisted
+    /// `JobSnapshot` from SQLite (`messages` + `assets`) so API polling works across restarts.
+    pub fn get_job_snapshot_or_db(&self, job_id: &str) -> Result<Option<JobSnapshot>> {
+        if let Some(rx) = self.subscribe_job(job_id) {
+            return Ok(Some(rx.borrow().clone()));
+        }
+        let Some(msg) = self.db.get_message_by_job_id(job_id)? else {
+            return Ok(None);
+        };
+        let phase = match msg.status.as_str() {
+            "completed" => JobPhase::Completed,
+            "canceled" => JobPhase::Canceled,
+            "failed" => JobPhase::Failed,
+            "running" => JobPhase::Sampling,
+            _ => JobPhase::Queued,
+        };
+        let total_steps = msg.steps.unwrap_or(10);
+        let step = if phase == JobPhase::Completed {
+            total_steps
+        } else {
+            0
+        };
+        let percent = match phase {
+            JobPhase::Completed => 100,
+            JobPhase::Queued => 3,
+            JobPhase::Sampling => 50,
+            _ => 0,
+        };
+        let workflow_label = msg.workflow_used.as_deref().map(|wf| match wf {
+            "moss_t2i" => WorkflowKind::MossT2I.label().to_string(),
+            "moss_control" => WorkflowKind::MossControl.label().to_string(),
+            "minimax_image_t2i" => WorkflowKind::MinimaxImageT2I.label().to_string(),
+            "minimax_image_edit" => WorkflowKind::MinimaxImageEdit.label().to_string(),
+            "minimax_video_t2va" => WorkflowKind::MinimaxVideoT2VA.label().to_string(),
+            "minimax_video_fl2va" => WorkflowKind::MinimaxVideoFL2VA.label().to_string(),
+            "minimax_video_ref2va" => WorkflowKind::MinimaxVideoRef2VA.label().to_string(),
+            other => other.to_string(),
+        });
+        let detail = match phase {
+            JobPhase::Completed => msg
+                .elapsed_ms
+                .map(|ms| format!("Completed in {:.1}s", (ms as f64) / 1000.0))
+                .unwrap_or_else(|| "Completed".to_string()),
+            JobPhase::Canceled => "Canceled".to_string(),
+            JobPhase::Failed => "Generation failed".to_string(),
+            _ => msg.status.clone(),
+        };
+        Ok(Some(JobSnapshot {
+            job_id: job_id.to_string(),
+            thread_id: msg.thread_id,
+            assistant_message_id: msg.id,
+            phase,
+            detail,
+            step,
+            total_steps,
+            percent,
+            workflow_label,
+            stack_name: msg.stack_used,
+            director_notes: msg.director_notes,
+            preview_data_url: None,
+            error: msg.error_text,
+            output_asset: msg.output_asset,
+        }))
+    }
+
     pub async fn polish_prompt(
         &self,
         raw_prompt: &str,
@@ -239,7 +306,13 @@ impl MediaOrchestrator {
             .audio_guide_asset_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
+        let has_video_refs = !req.reference_video_asset_ids.is_empty();
         let mut turn_ref_ids = req.reference_asset_ids.clone();
+        for vid_id in req.reference_video_asset_ids.iter().take(3) {
+            if !vid_id.trim().is_empty() {
+                turn_ref_ids.push(vid_id.trim().to_string());
+            }
+        }
         if let Some(ref aid) = req.audio_guide_asset_id
             && !aid.trim().is_empty()
         {
@@ -265,9 +338,12 @@ impl MediaOrchestrator {
             !req.reference_asset_ids.is_empty(),
             latest_thread_image.is_some(),
             has_audio_guide,
+            has_video_refs,
         );
         let prompt_preview = if req.prompt.trim().is_empty() {
-            if has_audio_guide {
+            if has_video_refs {
+                "Actor / motion reference video".to_string()
+            } else if has_audio_guide {
                 "Animate with audio guide".to_string()
             } else {
                 "Animate reference frame".to_string()
@@ -537,6 +613,17 @@ impl MediaOrchestrator {
         });
 
         let explicit_refs = self.db.get_assets_ordered(&req.reference_asset_ids)?;
+        let explicit_video_refs: Vec<MediaAsset> = self
+            .db
+            .get_assets_ordered(&req.reference_video_asset_ids)?
+            .into_iter()
+            .filter(MediaAsset::is_video)
+            .take(3)
+            .collect();
+        let explicit_video_has_audio: Vec<bool> = explicit_video_refs
+            .iter()
+            .map(|v| probe_video_file(&self.cfg.media_dir.join(&v.rel_path)).has_audio)
+            .collect();
         let highlight_guide_ref = match req.highlight_guide_asset_id.as_deref() {
             Some(gid) if !gid.trim().is_empty() => self.db.get_asset(gid.trim())?,
             _ => None,
@@ -558,6 +645,8 @@ impl MediaOrchestrator {
                     aspect: req.aspect,
                     requested_duration_secs: req.duration_secs,
                     explicit_refs,
+                    explicit_video_refs,
+                    explicit_video_has_audio,
                     highlight_guide_ref,
                     audio_guide_ref,
                     latest_thread_image,
@@ -599,6 +688,15 @@ impl MediaOrchestrator {
                 .iter()
                 .map(|a| a.original_name.clone())
                 .collect();
+            let mock_videos: Vec<UploadedRefVideo> = plan
+                .effective_video_refs
+                .iter()
+                .zip(plan.effective_video_has_audio.iter().copied())
+                .map(|(v, has_audio)| UploadedRefVideo {
+                    filename: v.original_name.clone(),
+                    has_audio,
+                })
+                .collect();
             let spec = WorkflowSpec {
                 kind: plan.workflow,
                 prompt: plan.final_prompt.clone(),
@@ -608,6 +706,7 @@ impl MediaOrchestrator {
                 seed: plan.seed,
                 steps: plan.steps,
                 uploaded_images: mock_uploads,
+                uploaded_videos: mock_videos,
                 uploaded_audio: plan
                     .audio_guide_ref
                     .as_ref()
@@ -669,6 +768,42 @@ impl MediaOrchestrator {
                 }
             }
 
+            let mut uploaded_videos = Vec::with_capacity(plan.effective_video_refs.len());
+            if !plan.effective_video_refs.is_empty() {
+                job_tx.send_modify(|s| {
+                    s.phase = JobPhase::UploadingRefs;
+                    s.detail = format!(
+                        "Uploading {} reference video clip(s) to {}…",
+                        plan.effective_video_refs.len(),
+                        target_stack.display_name()
+                    );
+                    s.percent = s.percent.max(23);
+                });
+                for (v_idx, vid_asset) in plan.effective_video_refs.iter().enumerate() {
+                    let disk_path = self.cfg.media_dir.join(&vid_asset.rel_path);
+                    let ext = PathBuf::from(&vid_asset.rel_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("mp4")
+                        .to_string();
+                    let upload_name =
+                        format!("frank_vid_{}_{v_idx}.{ext}", &vid_asset.sha256[..12]);
+                    let remote_name = self
+                        .comfy
+                        .upload_image(base_url, &disk_path, &upload_name)
+                        .await?;
+                    let has_audio = plan
+                        .effective_video_has_audio
+                        .get(v_idx)
+                        .copied()
+                        .unwrap_or(false);
+                    uploaded_videos.push(UploadedRefVideo {
+                        filename: remote_name,
+                        has_audio,
+                    });
+                }
+            }
+
             let uploaded_audio = if let Some(ref aud_asset) = plan.audio_guide_ref {
                 job_tx.send_modify(|s| {
                     s.phase = JobPhase::UploadingRefs;
@@ -704,6 +839,7 @@ impl MediaOrchestrator {
                 seed: plan.seed,
                 steps: plan.steps,
                 uploaded_images: uploaded_filenames,
+                uploaded_videos,
                 uploaded_audio,
                 video_frames: plan.video_frames,
                 filename_prefix: format!("frank_{}", &job_id[..8]),
@@ -1129,6 +1265,83 @@ fn format_elapsed_mmss(secs: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoProbeMeta {
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: Option<f64>,
+    pub has_audio: bool,
+}
+
+/// Inspects a video file via `ffprobe` (present in the container and standard Linux installs)
+/// to record real pixel dimensions, duration, and whether a mono/stereo audio stream exists,
+/// falling back to lightweight container FourCC scanning on synthetic test buffers.
+pub fn probe_video_file(path: &Path) -> VideoProbeMeta {
+    if let Ok(out) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ])
+        .arg(path)
+        .output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    {
+        let mut meta = VideoProbeMeta::default();
+        if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
+            for st in streams {
+                match st.get("codec_type").and_then(|c| c.as_str()) {
+                    Some("video") if meta.width == 0 => {
+                        meta.width = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        meta.height = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        if let Some(d) = st
+                            .get("duration")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                        {
+                            meta.duration_secs = Some(d);
+                        }
+                    }
+                    Some("audio") => {
+                        let ch = st.get("channels").and_then(|v| v.as_u64()).unwrap_or(2);
+                        // VHS get_audio specifically supports mono (1) and stereo (2)
+                        if (1..=2).contains(&ch) {
+                            meta.has_audio = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if meta.duration_secs.is_none()
+            && let Some(d) = val
+                .get("format")
+                .and_then(|f| f.get("duration"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+        {
+            meta.duration_secs = Some(d);
+        }
+        if meta.width > 0 || meta.has_audio || meta.duration_secs.is_some() {
+            return meta;
+        }
+    }
+
+    // Fallback FourCC scan for synthetic unit/E2E test buffers
+    let mut meta = VideoProbeMeta::default();
+    if let Ok(bytes) = std::fs::read(path) {
+        let has_audio_atom = bytes
+            .windows(4)
+            .any(|w| matches!(w, b"mp4a" | b"Opus" | b"vorb"));
+        meta.has_audio = has_audio_atom;
+    }
+    meta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,6 +1392,7 @@ mod tests {
                 aspect: AspectPreset::Square1x1,
                 duration_secs: None,
                 reference_asset_ids: vec![],
+                reference_video_asset_ids: vec![],
                 highlight_guide_asset_id: None,
                 audio_guide_asset_id: None,
                 explicit_seed: Some(1),
@@ -1195,6 +1409,7 @@ mod tests {
                 aspect: AspectPreset::Square1x1,
                 duration_secs: None,
                 reference_asset_ids: vec![],
+                reference_video_asset_ids: vec![],
                 highlight_guide_asset_id: None,
                 audio_guide_asset_id: None,
                 explicit_seed: Some(2),

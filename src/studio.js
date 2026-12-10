@@ -1,6 +1,8 @@
 (() => {
   const MAX_REFS = 16;
+  const MAX_VIDEO_REFS = 3;
   const refs = [];
+  const videoRefs = [];
   let audioRef = null; // { id, url, name }
   let videoPairMode = "start_end"; // "start_end" | "characters"
   let prePolishPrompt = null;
@@ -18,6 +20,10 @@
     if (input) {
       input.value = refs.map((r) => r.id).join(",");
     }
+    const vidInput = qs("#video-ids-input");
+    if (vidInput) {
+      vidInput.value = videoRefs.map((v) => v.id).join(",");
+    }
     const guideInput = qs("#highlight-guide-input");
     if (guideInput) {
       guideInput.value = refs[0]?.highlightGuideId || "";
@@ -28,8 +34,11 @@
     }
     const countBadge = qs("#ref-count-badge");
     if (countBadge) {
-      if (refs.length > 0) {
-        countBadge.textContent = `${refs.length}/${MAX_REFS} refs`;
+      if (refs.length > 0 || videoRefs.length > 0) {
+        const parts = [];
+        if (refs.length > 0) parts.push(`${refs.length}/${MAX_REFS} imgs`);
+        if (videoRefs.length > 0) parts.push(`${videoRefs.length}/${MAX_VIDEO_REFS} vids`);
+        countBadge.textContent = parts.join(" • ");
         countBadge.classList.remove("hidden");
       } else {
         countBadge.classList.add("hidden");
@@ -41,13 +50,13 @@
   function renderRefTray() {
     const tray = qs("#ref-tray");
     if (!tray) return;
-    if (refs.length === 0 && !audioRef) {
+    if (refs.length === 0 && videoRefs.length === 0 && !audioRef) {
       tray.innerHTML = "";
       tray.classList.add("hidden");
       return;
     }
     const mode = qs("#mode-input")?.value || "auto";
-    const isVideoPair = mode === "video" && refs.length === 2;
+    const isVideoPair = mode === "video" && refs.length === 2 && videoRefs.length === 0;
     const pairInput = qs("#video-pair-input");
     if (pairInput) {
       pairInput.value = isVideoPair ? videoPairMode : "auto";
@@ -107,6 +116,26 @@
          </div>`
       : "";
 
+    const videoChipsHtml = videoRefs
+      .map(
+        (v, vidx) => `
+      <div class="group relative flex items-center gap-2 rounded-xl border border-sky-400/30 bg-sky-950/35 p-1.5 pr-2.5 shadow-sm">
+        <div class="flex h-11 w-11 items-center justify-center rounded-lg border border-sky-400/20 bg-sky-500/10 text-sm font-semibold text-sky-300">▶</div>
+        <div class="flex flex-col items-start">
+          <button type="button" data-insert-tag="<Video ${vidx + 1}>" title="Click to insert <Video ${vidx + 1}> into prompt"
+            class="text-left text-xs leading-tight hover:text-sky-200 transition">
+            <div class="font-semibold text-sky-300">&lt;Video ${vidx + 1}&gt;</div>
+            <div class="max-w-[110px] truncate text-[11px] text-zinc-300">${escapeHtml(v.name || "clip.mp4")}</div>
+          </button>
+        </div>
+        <button type="button" data-remove-video-idx="${vidx}" aria-label="Remove reference video ${vidx + 1}"
+          class="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800 text-zinc-400 hover:bg-red-500/20 hover:text-red-300 transition">
+          ×
+        </button>
+      </div>`
+      )
+      .join("");
+
     const audioChipHtml = audioRef
       ? `<div class="group relative flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/35 p-1.5 pr-2.5 shadow-sm">
            <div class="flex h-11 w-11 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-base text-emerald-300">♫</div>
@@ -121,7 +150,7 @@
          </div>`
       : "";
 
-    tray.innerHTML = chipsHtml + pairToggleHtml + audioChipHtml;
+    tray.innerHTML = chipsHtml + pairToggleHtml + videoChipsHtml + audioChipHtml;
   }
 
   function escapeHtml(s) {
@@ -162,26 +191,45 @@
       : "text-xs text-amber-300 px-1";
   }
 
+  function isVideoFile(f) {
+    return (
+      (f.type && f.type.startsWith("video/")) ||
+      /\.(mp4|webm|mov|mkv)$/i.test(f.name || "")
+    );
+  }
+
   function isAudioFile(f) {
     return (
-      (f.type && f.type.startsWith("audio/")) ||
-      /\.(mp3|wav|ogg|m4a|flac)$/i.test(f.name || "")
+      !isVideoFile(f) &&
+      ((f.type && f.type.startsWith("audio/")) ||
+        /\.(mp3|wav|ogg|m4a|flac)$/i.test(f.name || ""))
     );
   }
 
   async function uploadFiles(fileList) {
     const all = Array.from(fileList || []);
     const imgFiles = all.filter((f) => f.type && f.type.startsWith("image/"));
+    const vidFiles = all.filter((f) => !f.type?.startsWith("image/") && isVideoFile(f));
     const audFiles = all.filter((f) => !f.type?.startsWith("image/") && isAudioFile(f));
-    if (imgFiles.length === 0 && audFiles.length === 0) return;
+    if (imgFiles.length === 0 && vidFiles.length === 0 && audFiles.length === 0) return;
 
-    const remaining = Math.max(0, MAX_REFS - refs.length);
-    if (imgFiles.length > 0 && remaining <= 0 && audFiles.length === 0) {
+    const remainingImgs = Math.max(0, MAX_REFS - refs.length);
+    const remainingVids = Math.max(0, MAX_VIDEO_REFS - videoRefs.length);
+    if (
+      imgFiles.length > 0 &&
+      remainingImgs <= 0 &&
+      vidFiles.length === 0 &&
+      audFiles.length === 0
+    ) {
       showStatus(`Already have ${MAX_REFS} reference images attached.`, true);
       return;
     }
 
-    const slice = [...imgFiles.slice(0, remaining), ...audFiles.slice(0, 1)];
+    const slice = [
+      ...imgFiles.slice(0, remainingImgs),
+      ...vidFiles.slice(0, remainingVids),
+      ...audFiles.slice(0, 1),
+    ];
     if (slice.length === 0) return;
 
     const fd = new FormData();
@@ -200,7 +248,7 @@
         throw new Error(txt || `HTTP ${resp.status}`);
       }
       const data = await resp.json();
-      let attachedAudio = false;
+      let forceVideoMode = false;
       for (const asset of data.assets || []) {
         if (asset.kind === "upload_audio") {
           audioRef = {
@@ -208,7 +256,19 @@
             url: asset.url,
             name: asset.original_name,
           };
-          attachedAudio = true;
+          forceVideoMode = true;
+        } else if (asset.kind === "upload_video") {
+          if (
+            !videoRefs.some((v) => v.id === asset.id) &&
+            videoRefs.length < MAX_VIDEO_REFS
+          ) {
+            videoRefs.push({
+              id: asset.id,
+              url: asset.url,
+              name: asset.original_name,
+            });
+          }
+          forceVideoMode = true;
         } else {
           addRefItem({
             id: asset.id,
@@ -217,12 +277,17 @@
           });
         }
       }
-      if (attachedAudio) {
+      if (forceVideoMode) {
         setMode("video");
         syncHiddenRefInput();
       }
+      const pi = qs("#prompt-input");
+      if (pi && videoRefs.length > 0 && refs.length > 0 && !pi.value.trim()) {
+        pi.placeholder =
+          "e.g. Replace the actor in <Video 1> with <Picture 1>, keeping the same motion and scene…";
+      }
       showStatus("");
-      qs("#prompt-input")?.focus();
+      pi?.focus();
     } catch (err) {
       showStatus(`Upload failed: ${err.message || err}`, true);
     }
@@ -500,7 +565,12 @@
       form.addEventListener("submit", (e) => {
         const val = (promptInput?.value || "").trim();
         const mode = qs("#mode-input")?.value || "auto";
-        if (!val && !(mode === "video" && refs.length > 0) && !audioRef) {
+        if (
+          !val &&
+          !(mode === "video" && refs.length > 0) &&
+          !audioRef &&
+          videoRefs.length === 0
+        ) {
           e.preventDefault();
           promptInput?.focus();
           return;
@@ -593,6 +663,15 @@
         const idx = Number(target.getAttribute("data-remove-idx"));
         if (!Number.isNaN(idx)) {
           refs.splice(idx, 1);
+          syncHiddenRefInput();
+        }
+        return;
+      }
+
+      if (target.hasAttribute("data-remove-video-idx")) {
+        const vidx = Number(target.getAttribute("data-remove-video-idx"));
+        if (!Number.isNaN(vidx)) {
+          videoRefs.splice(vidx, 1);
           syncHiddenRefInput();
         }
         return;

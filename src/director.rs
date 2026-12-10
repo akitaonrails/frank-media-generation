@@ -9,8 +9,8 @@ use crate::{
     config::{AppConfig, StackKind},
     db::MediaAsset,
     workflows::{
-        WorkflowKind, frames_to_seconds, normalize_picture_tags, seconds_to_minimax_frames,
-        snap_dim_32,
+        WorkflowKind, frames_to_seconds, normalize_picture_tags, normalize_video_and_picture_tags,
+        seconds_to_minimax_frames, snap_dim_32,
     },
 };
 
@@ -106,6 +106,8 @@ pub struct DirectorInput {
     pub aspect: AspectPreset,
     pub requested_duration_secs: Option<f64>,
     pub explicit_refs: Vec<MediaAsset>,
+    pub explicit_video_refs: Vec<MediaAsset>,
+    pub explicit_video_has_audio: Vec<bool>,
     pub highlight_guide_ref: Option<MediaAsset>,
     pub audio_guide_ref: Option<MediaAsset>,
     pub latest_thread_image: Option<MediaAsset>,
@@ -125,6 +127,8 @@ pub struct DirectorPlan {
     pub video_frames: u32,
     pub duration_secs: Option<f64>,
     pub effective_refs: Vec<MediaAsset>,
+    pub effective_video_refs: Vec<MediaAsset>,
+    pub effective_video_has_audio: Vec<bool>,
     pub audio_guide_ref: Option<MediaAsset>,
     pub inherited_thread_image: bool,
     pub notes: String,
@@ -156,8 +160,9 @@ impl AiDirector {
         has_explicit_refs: bool,
         has_prev_thread_image: bool,
         has_audio_guide: bool,
+        has_video_refs: bool,
     ) -> StackKind {
-        if has_audio_guide {
+        if has_audio_guide || has_video_refs {
             return StackKind::MinimaxVideo;
         }
         let lower = raw_prompt.trim().to_ascii_lowercase();
@@ -205,10 +210,23 @@ impl AiDirector {
 
         // 1. Determine whether the user is implicitly editing or animating the latest image in the conversation
         let mut effective_refs = input.explicit_refs.clone();
+        let mut effective_video_refs: Vec<MediaAsset> =
+            input.explicit_video_refs.iter().take(3).cloned().collect();
+        let mut effective_video_has_audio: Vec<bool> = input
+            .explicit_video_has_audio
+            .iter()
+            .take(effective_video_refs.len())
+            .copied()
+            .collect();
+        while effective_video_has_audio.len() < effective_video_refs.len() {
+            effective_video_has_audio.push(false);
+        }
+
         let mut inherited_thread_image = false;
         let has_audio_guide = input.audio_guide_ref.is_some();
+        let has_video_refs = !effective_video_refs.is_empty();
 
-        let wants_video = if has_audio_guide {
+        let wants_video = if has_audio_guide || has_video_refs {
             true
         } else {
             match input.mode {
@@ -224,7 +242,7 @@ impl AiDirector {
             && let Some(ref prev_img) = input.latest_thread_image
         {
             let implicit_followup = (wants_video
-                && (has_audio_guide || detect_animate_previous_intent(&lower)))
+                && (has_audio_guide || has_video_refs || detect_animate_previous_intent(&lower)))
                 || (!wants_video && detect_iterative_edit_intent(&lower));
             if implicit_followup {
                 effective_refs.push(prev_img.clone());
@@ -240,7 +258,12 @@ impl AiDirector {
         let ref_count = effective_refs.len();
 
         // 2. Choose the optimal workflow
-        let workflow = if wants_video {
+        let workflow = if has_video_refs {
+            effective_refs.truncate(9);
+            effective_video_refs.truncate(3);
+            effective_video_has_audio.truncate(effective_video_refs.len());
+            WorkflowKind::MinimaxVideoRef2VA
+        } else if wants_video {
             choose_video_workflow(&lower, input.video_pair_mode, &mut effective_refs)
         } else if has_highlight_guide && ref_count >= 1 {
             WorkflowKind::MinimaxImageEdit
@@ -306,8 +329,13 @@ impl AiDirector {
         let final_ref_count = effective_refs.len();
 
         // 3. Determine resolution (snapped to 32px, or 0x0 auto-match on single-image edit)
-        let (width, height, res_note) =
-            choose_dimensions(workflow, input.aspect, &lower, &effective_refs);
+        let (width, height, res_note) = choose_dimensions(
+            workflow,
+            input.aspect,
+            &lower,
+            &effective_refs,
+            &effective_video_refs,
+        );
 
         // 4. Determine steps, seed, and video duration
         let seed = input
@@ -326,6 +354,12 @@ impl AiDirector {
             let secs = input
                 .requested_duration_secs
                 .or_else(|| parse_duration_from_prompt(&lower))
+                .or_else(|| {
+                    effective_video_refs
+                        .first()
+                        .and_then(|v| v.duration_secs)
+                        .map(|d| d.clamp(2.5, 10.2))
+                })
                 .unwrap_or(5.0);
             let frames = seconds_to_minimax_frames(secs);
             (frames, Some(frames_to_seconds(frames)))
@@ -333,9 +367,13 @@ impl AiDirector {
             (0, None)
         };
 
-        // 5. Build / enrich prompt + normalize `<Picture K>` tags when needed
+        // 5. Build / enrich prompt + normalize `<Picture K>` / `<Video K>` tags when needed
         let base_prompt = if trimmed.is_empty() {
-            if has_audio_guide {
+            if has_video_refs && final_ref_count > 0 {
+                "Replace the subject in <Video 1> with the person in <Picture 1>, preserving <Video 1>'s motion, camera framing, expressions, and scene lighting.".to_string()
+            } else if has_video_refs {
+                "Recreate the motion and framing of <Video 1> with crisp cinematic detail and synchronized audio.".to_string()
+            } else if has_audio_guide {
                 "The person performs and sings expressively in natural lip synchronization with the audio track, subtle head rhythm, and authentic lighting.".to_string()
             } else if workflow == WorkflowKind::MinimaxVideoFL2VA {
                 "Smooth cinematic camera movement bringing the scene to life with natural ambient sound.".to_string()
@@ -356,9 +394,14 @@ impl AiDirector {
             build_highlighted_region_prompt(&working_prompt, final_ref_count - 1, guide_idx)
         } else {
             match workflow {
-                WorkflowKind::MinimaxImageEdit | WorkflowKind::MinimaxVideoRef2VA => {
+                WorkflowKind::MinimaxImageEdit => {
                     normalize_picture_tags(&working_prompt, final_ref_count)
                 }
+                WorkflowKind::MinimaxVideoRef2VA => normalize_video_and_picture_tags(
+                    &working_prompt,
+                    final_ref_count,
+                    &effective_video_has_audio,
+                ),
                 _ => working_prompt,
             }
         };
@@ -375,6 +418,17 @@ impl AiDirector {
                 "bound {} reference image{}",
                 final_ref_count,
                 if final_ref_count == 1 { "" } else { "s" }
+            ));
+        }
+        if !effective_video_refs.is_empty() {
+            reasons.push(format!(
+                "bound {} reference video{}",
+                effective_video_refs.len(),
+                if effective_video_refs.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             ));
         }
         reasons.push(res_note);
@@ -399,6 +453,8 @@ impl AiDirector {
             video_frames,
             duration_secs,
             effective_refs,
+            effective_video_refs,
+            effective_video_has_audio,
             audio_guide_ref: input.audio_guide_ref.clone(),
             inherited_thread_image,
             notes: reasons.join(" • "),
@@ -641,11 +697,25 @@ fn choose_video_workflow(
     }
 }
 
+fn aspect_from_dimensions(width: u32, height: u32) -> Option<AspectPreset> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if height as f64 > width as f64 * 1.18 {
+        Some(AspectPreset::Portrait9x16)
+    } else if (width as f64 - height as f64).abs() / (width.max(height) as f64) < 0.15 {
+        Some(AspectPreset::Square1x1)
+    } else {
+        Some(AspectPreset::Widescreen16x9)
+    }
+}
+
 fn choose_dimensions(
     workflow: WorkflowKind,
     preset: AspectPreset,
     lower: &str,
     refs: &[MediaAsset],
+    video_refs: &[MediaAsset],
 ) -> (u32, u32, String) {
     // Auto-match source resolution for single/multi-ref image editing when aspect is Auto
     if workflow == WorkflowKind::MinimaxImageEdit && preset == AspectPreset::Auto {
@@ -654,21 +724,16 @@ fn choose_dimensions(
 
     let effective_preset = if preset != AspectPreset::Auto {
         preset
-    } else if workflow == WorkflowKind::MinimaxVideoFL2VA && !refs.is_empty() {
-        let r = &refs[0];
-        if r.width > 0 && r.height > 0 {
-            if r.height as f64 > r.width as f64 * 1.18 {
-                AspectPreset::Portrait9x16
-            } else if (r.width as f64 - r.height as f64).abs() / (r.width.max(r.height) as f64)
-                < 0.15
-            {
-                AspectPreset::Square1x1
-            } else {
-                AspectPreset::Widescreen16x9
-            }
-        } else {
-            infer_aspect_from_text(lower)
-        }
+    } else if workflow == WorkflowKind::MinimaxVideoRef2VA
+        && let Some(v0) = video_refs.first()
+        && let Some(vp) = aspect_from_dimensions(v0.width, v0.height)
+    {
+        vp
+    } else if workflow == WorkflowKind::MinimaxVideoFL2VA
+        && let Some(r0) = refs.first()
+        && let Some(rp) = aspect_from_dimensions(r0.width, r0.height)
+    {
+        rp
     } else {
         infer_aspect_from_text(lower)
     };
@@ -897,6 +962,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: None,
@@ -919,6 +986,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: Some(prev.clone()),
@@ -944,6 +1013,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: Some(prev),
@@ -967,6 +1038,8 @@ mod tests {
                     aspect: AspectPreset::Widescreen16x9,
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: None,
@@ -987,6 +1060,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("a"), dummy_asset("b")],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: None,
@@ -1011,6 +1086,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("start"), dummy_asset("end")],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: None,
@@ -1031,6 +1108,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![dummy_asset("char1"), dummy_asset("char2")],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: None,
                     latest_thread_image: None,
@@ -1051,6 +1130,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: None,
                     explicit_refs: vec![dummy_asset("clean_photo")],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: Some(dummy_asset("highlighted_guide")),
                     audio_guide_ref: None,
                     latest_thread_image: None,
@@ -1087,6 +1168,8 @@ mod tests {
                     aspect: AspectPreset::Auto,
                     requested_duration_secs: Some(5.0),
                     explicit_refs: vec![portrait_asset],
+                    explicit_video_refs: vec![],
+                    explicit_video_has_audio: vec![],
                     highlight_guide_ref: None,
                     audio_guide_ref: Some(song_asset),
                     latest_thread_image: None,
@@ -1099,6 +1182,43 @@ mod tests {
         assert_eq!((p7_sing.width, p7_sing.height), (544, 960));
         assert!(p7_sing.audio_guide_ref.is_some());
         assert!(p7_sing.notes.contains("anchored lip-sync audio guide"));
+
+        // 8. Reference video + portrait photo routes to MinimaxVideoRef2VA, matching <Video 1>'s vertical aspect!
+        let mut square_headshot = dummy_asset("my_headshot");
+        square_headshot.width = 1024;
+        square_headshot.height = 1024;
+        let mut actor_clip = dummy_asset("actor_clip");
+        actor_clip.kind = "upload_video".into();
+        actor_clip.mime_type = "video/mp4".into();
+        actor_clip.width = 1080;
+        actor_clip.height = 1920;
+        actor_clip.duration_secs = Some(5.2);
+
+        let p8_swap = director
+            .plan(
+                &cfg,
+                &DirectorInput {
+                    raw_prompt: "Replace the actor's face in the video with my photo".into(),
+                    mode: RequestedMode::Auto,
+                    aspect: AspectPreset::Auto,
+                    requested_duration_secs: None,
+                    explicit_refs: vec![square_headshot],
+                    explicit_video_refs: vec![actor_clip],
+                    explicit_video_has_audio: vec![true],
+                    highlight_guide_ref: None,
+                    audio_guide_ref: None,
+                    latest_thread_image: None,
+                    explicit_seed: Some(50),
+                    video_pair_mode: VideoPairMode::Auto,
+                },
+            )
+            .await;
+        assert_eq!(p8_swap.workflow, WorkflowKind::MinimaxVideoRef2VA);
+        assert_eq!((p8_swap.width, p8_swap.height), (544, 960));
+        assert!(p8_swap.final_prompt.contains("<Picture 1>"));
+        assert!(p8_swap.final_prompt.contains("<Video 1>"));
+        assert!(p8_swap.final_prompt.contains("<Audio 1>"));
+        assert!(p8_swap.notes.contains("bound 1 reference video"));
     }
 
     #[test]
